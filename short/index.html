@@ -2192,10 +2192,20 @@ const RULES = {
     const date = run.date, all = withRun(run), klines = load(KLINES, []);
     const a = Analysis.analyze(all, date, klines), list = a.codes.map((c) => a.by[c]);
     const w = run.at && new Date(run.at), two = (n) => String(n).padStart(2, "0");
+    const names = load(NAMES, {});
     const head = ["短期走勢 app 記錄（盤中按下複製，判讀即鎖定）",
-      `分析時間：${date} ${w ? two(w.getHours()) + ":" + two(w.getMinutes()) : "不明"}`,
-      `走勢讀到：${list.length ? clock(lastMinute(run)) : "沒有個股"}`];
-    head.push(run.market ? `大盤：昨收 ${run.market.prev}、開 ${run.market.open}、當時 ${run.market.price}` : "大盤：沒有上傳");
+      `分析時間：${date} ${w ? two(w.getHours()) + ":" + two(w.getMinutes()) : "不明"}`];
+    // 沒有個股分時圖就沒有當沖判讀。講清楚這次傳了什麼，免得只複製到一排空欄位
+    if (!list.length) {
+      head.push("這次沒有個股的分時圖，所以沒有當沖判讀可以記錄。");
+      if (run.ks && run.ks.length) head.push(`這次只有日K線圖：${run.ks.map((c) => `${names[c] || c} ${c}`).join("、")}`);
+      if (run.market) head.push("這次只有大盤分時圖。");
+      head.push("請上傳個股的「分時」截圖（投資先生 → 個股 → 分時），再按一次複製記錄。");
+      return head.join("\n");
+    }
+    head.push(`走勢讀到：${clock(lastMinute(run))}`);
+    if (run.ks && run.ks.length) head.push(`只有日K線圖、沒有分時圖的：${run.ks.map((c) => `${names[c] || c} ${c}`).join("、")}`);
+    head.push(run.market ? `大盤：昨收 ${run.market.prev}、開 ${run.market.open}、當時 ${run.market.price}` : "大盤：沒有上傳（大盤方向的規律會算不出來）");
     const rows = ["", "#日期,截圖時間,進場時間,代號,名稱,昨收,開盤,當時價,當時最高,當時最低,方向,機率%,規律條數"], side = [];
     for (const o of list) {
       const r = o.record, j = judgeOf(r, run.market, all, klines), at = j.now, shot = clock(r.curve.length - 1);
@@ -2220,6 +2230,14 @@ const RULES = {
   $("copyRun").addEventListener("click", async () => {
     const text = runText(shown), note = $("copyNote"), box = $("copyBox");
     if (!text) return;
+    // 沒有個股就不要複製，直接在畫面上說，免得貼過去只是一排空欄位
+    if (!shown.records.length) {
+      box.hidden = true; note.hidden = false;
+      note.className = "warn";
+      note.textContent = "這次沒有個股的分時圖，沒有判讀可以複製。請先上傳個股的「分時」截圖。";
+      return;
+    }
+    note.className = "muted";
     try {
       await navigator.clipboard.writeText(text);
       box.hidden = true; note.hidden = false; note.textContent = "已複製。打開 Claude 貼上就可以了。";
