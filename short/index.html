@@ -1189,7 +1189,7 @@ const RULES = {
       { text: "個股跳空開高，當天收盤仍高於昨收；或跳空開低，當天收盤仍低於昨收的機率為", rows: [
         ["所有跳空", { 2454: [41, 59], 3443: [42, 61], 6526: [49, 60], 2379: [28, 58], 6285: [39, 59] }],
         ["開盤價和昨收相差 3% 以上", { 2454: [16, 19], 3443: [27, 33], 6526: [20, 21], 2379: [3, 5], 6285: [14, 17] }]] },
-      { text: "個股跳空開高但開盤到 10:00 下跌（或跳空開低但開盤到 10:00 上漲），10:00 之後到收盤繼續同方向的機率為", rows: [
+      { text: "個股跳空開高但開盤到 10:00 下跌（或跳空開低但開盤到 10:00 上漲），也就是開盤後往平盤走，10:00 之後到收盤繼續同方向的機率為", rows: [
         ["10:00 到當天收盤", { 2454: [16, 25], 3443: [17, 32], 6526: [7, 21], 2379: [20, 36], 6285: [16, 25] }]] }] },
     { title: "個股跟著大盤", rules: [
       { text: "大盤（台灣加權指數）在某一小時出現以下漲跌時，個股在同一小時也往同方向走的機率為", rows: [
@@ -1615,7 +1615,8 @@ const RULES = {
     }
     if (flow) row("大盤與法人相反，照大盤", (i) => (way[i] && way[i] * flow < 0 ? pick(way[i], odds(DAY, "照當時的大盤方向", TIMES[i])) : null));
 
-    if (gap > 0 ? last >= 60 && curve[60] < open : gap < 0 && last >= 60 && curve[60] > open) row("跳空後到 10:00 往回走", (i) => (i ? null : pick(-gap, odds(GAP, "10:00 之後到收盤繼續", "10:00"))));
+    // 方向是 -gap，和上面跳空那一列（用 gap）必定相反，所以一定要加 note 說明，否則兩行並排會像兩個互相打架的獨立證據
+    if (gap > 0 ? last >= 60 && curve[60] < open : gap < 0 && last >= 60 && curve[60] > open) row("跳空後到 10:00 往平盤走（已退過開盤價）", (i) => (i ? null : pick(-gap, odds(GAP, "10:00 之後到收盤繼續", "10:00"))), `和上面「個股跳空開${gap > 0 ? "高" : "低"}」那一列方向必定相反，是同一件事的兩種看法，不是兩條各自獨立的規律。這條沒有一檔達 65%。`);
 
     // 交易量
     const level = (i) => (volume[i] >= 1 ? "高於平均" : "低於平均");
@@ -2058,10 +2059,17 @@ const RULES = {
     $("back").hidden = run === newest;
     const a = Analysis.analyze(all, date, klines), list = a.codes.map((c) => a.by[c]);
     const alone = klines.filter((k) => k.date === date && run.ks.includes(k.code));
-    $("report").replaceChildren(...(list.length ? [...list.map((o) => judgeCard(o.record, markets[date], all, klines)), ruleCard(all, a, klines), summary(a, list, markets[date])] : []), ...marketCard(markets[date], list), ...list.map(detail), ...alone.map(kOnly));
+    $("report").replaceChildren(...(list.length ? [...(list.length > 1 ? [togetherNote(list.length)] : []), ...list.map((o) => judgeCard(o.record, markets[date], all, klines)), ruleCard(all, a, klines), summary(a, list, markets[date])] : []), ...marketCard(markets[date], list), ...list.map(detail), ...alone.map(kOnly));
     $("habitArea").hidden = !list.length;
     if (list.length) showHabit(run);
   }
+
+  // 多檔並排看起來像多份各自獨立的證據，其實不是：各檔多半一起對、一起錯。
+  // 2026-12-29 實測 64 個交易日，規律成不成立的兩兩一致率，同族群 70%、跨族群 70%，
+  // 完全一樣，所以原因是大盤而不是同類股（IC設計、網通那種分法）。依據在 規律驗證/說明.txt。
+  const togetherNote = (n) => el("div", { className: "card" },
+    el("p", { textContent: `下面 ${n} 檔的判讀，不是 ${n} 份各自獨立的證據。` }),
+    el("p", { className: "muted", textContent: "各檔多半一起對、一起錯，因為大家都跟著大盤走。檔數多不代表把握大。" }));
 
   const WAY = { 1: "往上", 0: "持平", "-1": "往下" };
   function showHabit(run) {
@@ -2122,8 +2130,10 @@ const RULES = {
       const cell = (c, i) => el("td", { className: i === at ? "now" : "" }, ...(c ? [el("b", { textContent: `${word(c.side)} ${odds(pooled(c.by))}` }), el("small", { textContent: own(c.by) })] : ["－"]));
       box.append(el("table", {}, el("tr", {}, ...["符合的規律", ...Judge.TIMES].map((t) => el("th", { textContent: t }))),
         ...j.rows.map((r) => el("tr", {}, el("td", {}, r.label, r.note ? el("small", { textContent: r.note }) : null), ...r.cells.map(cell))),
-        ...(j.done ? [el("tr", {}, el("td", { textContent: "當天實際：到收盤" }), ...j.actual.map((v, i) => el("td", { className: i === at ? "now" : "", textContent: v === null ? "－" : sign(v) + "%" })))] : [])));
-      box.append(el("p", { className: "muted", textContent: "在該時間點照這個方向，抱到收盤獲利（或走勢延續）的機率。大字是合計，小字是這一檔。低於 50% 代表過去照這個方向做，多半沒有獲利。未扣約 0.4% 的交易成本。各條規律彼此重疊，不能相乘或相加。" }));
+        // 這一列是股價本身的漲跌，不是損益。同一個表格裡可能同時有做多和做空的列，
+        // 一個數字沒辦法同時當成兩邊的損益，所以標題寫明是「股價」，正負的意思由下面那段說明。
+        ...(j.done ? [el("tr", {}, el("td", {}, "當天實際：到收盤的股價", el("small", { textContent: "不是損益" })), ...j.actual.map((v, i) => el("td", { className: i === at ? "now" : "", textContent: v === null ? "－" : sign(v) + "%" })))] : [])));
+      box.append(el("p", { className: "muted", textContent: "在該時間點照這個方向，抱到收盤獲利（或走勢延續）的機率。大字是合計，小字是這一檔。低於 50% 代表過去照這個方向做，多半沒有獲利。未扣約 0.4% 的交易成本。各條規律彼此重疊，不能相乘或相加。最後一列是股價自己的漲跌，不是損益：做多要看到正數才是賺，做空要看到負數才是賺。" }));
     }
     if (j.mismatch) box.append(el("p", { className: "warn", textContent: `分時圖的昨收是 ${money(record.prev)}，但 60分K線圖上 ${j.mismatch.day} 收 ${money(j.mismatch.close)}，兩張圖可能不是同一天，請核對日期（除權息日除外）。` }));
     if (j.close.length) {
@@ -2152,6 +2162,13 @@ const RULES = {
   }
 
   // 使用者自訂的 11:00 規則
+  // 做多靠股價漲、做空靠股價跌，所以損益是「方向 × 股價漲跌」。未扣交易成本。
+  const gainWord = (side, move) => {
+    const g = side * move;
+    // 小數位數跟 sign() 一樣取 1 位，同一句話裡的兩個數字才不會一個 1 位一個 2 位
+    return Math.abs(g) < 0.05 ? `做${side > 0 ? "多" : "空"}幾乎平手` : `做${side > 0 ? "多" : "空"}${g > 0 ? "賺" : "賠"} ${Math.abs(g).toFixed(1)}%`;
+  };
+
   function ruleCard(all, a, klines) {
     const priors = Object.fromEntries(a.codes.map((c) => [c, a.by[c].prior]));
     const r = Analysis.rule(all, a.date, load(HOURS, []), Analysis.closeBook(all, klines, load(CLOSES, {})), priors), hits = r.rows.filter((o) => o.side);
@@ -2159,17 +2176,22 @@ const RULES = {
     if (!hits.length) box.append(el("h3", { textContent: r.rows.some((o) => o.state !== "ready") ? "目前沒有股票符合（有股票還不能判斷）" : "沒有股票符合" }));
     for (const o of hits) {
       box.append(el("h3", { textContent: `${o.record.name}：11:00 進場，可考慮做${o.side > 0 ? "多" : "空"}` }),
-        el("p", { textContent: `前三日 ${sign(o.prior)}%，開盤到 11:00 ${sign(o.morning)}%。` + (o.actual === null ? "" : `當天 11:00 到收盤實際 ${sign(o.actual)}%。`) }));
+        // 這張卡的方向是確定的，所以把股價漲跌換算成做這個方向的賺賠，免得做空看到負數以為虧
+        el("p", { textContent: `前三日 ${sign(o.prior)}%，開盤到 11:00 ${sign(o.morning)}%。` + (o.actual === null ? "" : `當天 11:00 到收盤股價 ${sign(o.actual)}%，${gainWord(o.side, o.actual)}。`) }));
       if (Math.abs(Math.abs(o.prior) - Analysis.LIMIT.prior) < 0.3) box.append(el("p", { className: "warn", textContent: "前三日漲跌剛好在 3% 附近，請自行核對。" }));
     }
     for (const way of new Set(hits.map((o) => o.side))) {
       const g = r.history[way];
-      box.append(el("p", { textContent: g.count ? `過去符合「做${way > 0 ? "多" : "空"}」條件 ${g.days} 天 ${g.count} 筆，11:00 到收盤上漲 ${odds([g.up, g.count])}、持平 ${odds([g.count - g.up - g.down, g.count])}、下跌 ${odds([g.down, g.count])}，中位數 ${sign(g.median)}%。` : "過去沒有符合的日子可以對照。" }));
+      // 和上面判讀卡一樣先講「獲利機率」，兩張卡的成功率才是同一個定義（做多靠漲、做空靠跌）
+      const win = way > 0 ? g.up : g.down;
+      box.append(el("p", {}, g.count ? el("span", {}, `過去符合「做${way > 0 ? "多" : "空"}」條件 ${g.days} 天 ${g.count} 筆，`,
+        el("b", { textContent: `11:00 進場抱到收盤獲利的機率 ${odds([win, g.count])}` }),
+        `。股價上漲 ${odds([g.up, g.count])}、持平 ${odds([g.count - g.up - g.down, g.count])}、下跌 ${odds([g.down, g.count])}，股價中位數 ${sign(g.median)}%（做${way > 0 ? "多" : "空"}要看到${way > 0 ? "正" : "負"}數才是賺）。`) : "過去沒有符合的日子可以對照。"));
     }
     const early = r.rows.filter((o) => o.state === "early").map((o) => o.record.name), missing = r.rows.filter((o) => o.state === "missing").map((o) => o.record.name);
     if (early.length) box.append(el("p", { className: "warn", textContent: `${early.join("、")}：截圖還沒到 11:00，請在 11:00 重新截圖。` }));
     if (missing.length) box.append(el("p", { className: "warn", textContent: `${missing.join("、")}：缺前三日收盤，請一起上傳日K線圖。` }));
-    box.append(el("p", { className: "muted", textContent: "規則：前三日累計跌 3% 以上，且 11:00 低於開盤 → 做多；前三日累計漲 3% 以上，且 11:00 高於開盤 → 做空。只看當天到收盤，由使用者自行決定，不是投資建議。這張卡只管 11:00 進場，和上面「規律與機率」的判讀各算各的，方向可能相反——進場時間不同，結果本來就可能不一樣。" }));
+    box.append(el("p", { className: "muted", textContent: "規則：前三日累計跌 3% 以上，且 11:00 低於開盤 → 做多；前三日累計漲 3% 以上，且 11:00 高於開盤 → 做空。只看當天到收盤，由使用者自行決定，不是投資建議。這張卡只管 11:00 進場，和上面「規律與機率」的判讀各算各的，方向可能相反——進場時間不同，結果本來就可能不一樣。兩張卡的「獲利機率」是同一個意思（做多靠股價漲、做空靠股價跌，都未扣約 0.4% 的交易成本），但算的是不同條件下的不同日子，不能直接比大小。" }));
     return box;
   }
 
