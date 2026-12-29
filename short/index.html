@@ -1610,8 +1610,8 @@ const RULES = {
     if (full && trend === null) out.missing.push("前 6 個交易日的收盤（60分K或日K線圖）：個股和法人方向是否相反");
     out.flow = flow; out.trend = c6 ? (c1 / c6 - 1) * 100 : null;
     if (flow && trend && trend * flow < 0) {
-      row("個股與法人相反，照法人", (i) => pick(sg(flow), odds(DAY, "照法人方向", TIMES[i])));
-      row("個股與法人相反，照個股", (i) => pick(trend, odds(DAY, "照前 5 天的個股走勢", TIMES[i])));
+      row("個股與法人相反，照法人", (i) => pick(sg(flow), odds(DAY, "照法人方向", TIMES[i])), "和下一列是二選一的兩種做法，方向必定相反，不是兩條各自獨立的規律");
+      row("個股與法人相反，照個股", (i) => pick(trend, odds(DAY, "照前 5 天的個股走勢", TIMES[i])), "和上一列是二選一的兩種做法，方向必定相反，不是兩條各自獨立的規律");
     }
     if (flow) row("大盤與法人相反，照大盤", (i) => (way[i] && way[i] * flow < 0 ? pick(way[i], odds(DAY, "照當時的大盤方向", TIMES[i])) : null));
 
@@ -2106,13 +2106,17 @@ const RULES = {
     const j = Judge.run({ record, market, snap, flows: load(FLOWS, {})[record.code], closes: Analysis.closeBook(all, klines, load(CLOSES, {}))[record.code] || {}, index: indexBook() });
     const own = (by) => (by[record.code] ? `${record.name} ${odds(by[record.code])}` : ""), box = el("div", { className: "card notice judge" }, el("p", { className: "muted", textContent: "今日判讀" }));
     const word = (s) => (s > 0 ? "做多" : "做空"), at = j.now;
-    box.append(el("h3", { textContent: `${record.name} ${record.code}：${at < 0 ? "10:00 以後的截圖才能判讀當沖方向" : `${Judge.TIMES[at]} 的判讀`}` }));
+    box.append(el("h3", { textContent: `${record.name} ${record.code}：${at < 0 ? "10:00 以後的截圖才能判讀當沖方向" : `${Judge.TIMES[at]} 進場的判讀`}` }));
     if (at >= 0) {
-      const cells = j.rows.map((r) => r.cells[at]).filter(Boolean);
+      const cells = j.rows.map((r) => r.cells[at]).filter(Boolean), many = {};
       for (const s of [1, -1]) {
         const p = cells.filter((c) => c.side === s).map((c) => pooled(c.by)).map(([a, b]) => Math.round(a / b * 100)).sort((a, b) => a - b);
-        if (p.length) box.append(el("p", {}, el("b", { textContent: `${word(s)}：` }), `${p.length} 條規律符合，抱到收盤獲利的機率 ${p[0] === p[p.length - 1] ? p[0] : `${p[0]}～${p[p.length - 1]}`}%`));
+        many[s] = p.length;
+        if (p.length) box.append(el("p", {}, el("b", { textContent: `${word(s)}：` }), `在 ${Judge.TIMES[at]} 進場，抱到收盤獲利的機率 ${p[0] === p[p.length - 1] ? p[0] : `${p[0]}～${p[p.length - 1]}`}%`,
+          el("small", { textContent: `${p.length} 條規律符合。各條彼此重疊（例如「跳空開低」和「跳空開低＋量」是同一個條件再切細），條數多不代表把握大。` })));
       }
+      // 多空同時觸發很常見（法人那兩列就必定一多一空），不講明的話兩行並排會看起來像互相打架
+      if (many[1] && many[-1]) box.append(el("p", { className: "warn", textContent: `⚠ 今天多空訊號分歧：${many[1]} 條看多、${many[-1]} 條看空。機率高的那一邊不代表就該做那一邊——兩邊算的是不同條件下的不同日子，不能直接比大小。這種日子可以不做。` }));
     }
     if (j.rows.length) {
       const cell = (c, i) => el("td", { className: i === at ? "now" : "" }, ...(c ? [el("b", { textContent: `${word(c.side)} ${odds(pooled(c.by))}` }), el("small", { textContent: own(c.by) })] : ["－"]));
@@ -2151,10 +2155,10 @@ const RULES = {
   function ruleCard(all, a, klines) {
     const priors = Object.fromEntries(a.codes.map((c) => [c, a.by[c].prior]));
     const r = Analysis.rule(all, a.date, load(HOURS, []), Analysis.closeBook(all, klines, load(CLOSES, {})), priors), hits = r.rows.filter((o) => o.side);
-    const box = el("div", { className: "card notice" }, el("p", { className: "muted", textContent: "11:00 提醒（自訂規則）" }));
+    const box = el("div", { className: "card notice" }, el("p", { className: "muted", textContent: "11:00 進場提醒（自訂規則）" }));
     if (!hits.length) box.append(el("h3", { textContent: r.rows.some((o) => o.state !== "ready") ? "目前沒有股票符合（有股票還不能判斷）" : "沒有股票符合" }));
     for (const o of hits) {
-      box.append(el("h3", { textContent: `${o.record.name}：可考慮做${o.side > 0 ? "多" : "空"}` }),
+      box.append(el("h3", { textContent: `${o.record.name}：11:00 進場，可考慮做${o.side > 0 ? "多" : "空"}` }),
         el("p", { textContent: `前三日 ${sign(o.prior)}%，開盤到 11:00 ${sign(o.morning)}%。` + (o.actual === null ? "" : `當天 11:00 到收盤實際 ${sign(o.actual)}%。`) }));
       if (Math.abs(Math.abs(o.prior) - Analysis.LIMIT.prior) < 0.3) box.append(el("p", { className: "warn", textContent: "前三日漲跌剛好在 3% 附近，請自行核對。" }));
     }
@@ -2165,7 +2169,7 @@ const RULES = {
     const early = r.rows.filter((o) => o.state === "early").map((o) => o.record.name), missing = r.rows.filter((o) => o.state === "missing").map((o) => o.record.name);
     if (early.length) box.append(el("p", { className: "warn", textContent: `${early.join("、")}：截圖還沒到 11:00，請在 11:00 重新截圖。` }));
     if (missing.length) box.append(el("p", { className: "warn", textContent: `${missing.join("、")}：缺前三日收盤，請一起上傳日K線圖。` }));
-    box.append(el("p", { className: "muted", textContent: "規則：前三日累計跌 3% 以上，且 11:00 低於開盤 → 做多；前三日累計漲 3% 以上，且 11:00 高於開盤 → 做空。只看當天到收盤，由使用者自行決定，不是投資建議。" }));
+    box.append(el("p", { className: "muted", textContent: "規則：前三日累計跌 3% 以上，且 11:00 低於開盤 → 做多；前三日累計漲 3% 以上，且 11:00 高於開盤 → 做空。只看當天到收盤，由使用者自行決定，不是投資建議。這張卡只管 11:00 進場，和上面「規律與機率」的判讀各算各的，方向可能相反——進場時間不同，結果本來就可能不一樣。" }));
     return box;
   }
 
