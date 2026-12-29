@@ -22,6 +22,7 @@ p{margin:6px 0}.muted{color:var(--muted);font-size:14px}.warn{color:var(--warn)}
 .card{background:var(--card);border-radius:12px;padding:14px;margin:12px 0}
 button,.pick{font:inherit;border:0;border-radius:10px;padding:12px 18px;min-height:44px;background:var(--accent);color:var(--bg);cursor:pointer;display:inline-block}
 button.plain{background:none;color:var(--accent);padding:8px 4px}
+#copyBox{width:100%;font-family:ui-monospace,monospace;font-size:12px;border:1px solid var(--line);border-radius:8px;padding:8px;background:var(--card);color:inherit}
 button:disabled{opacity:.4}
 :focus-visible,.pick:focus-within{outline:3px solid var(--accent);outline-offset:2px}
 input[type=file]{position:absolute;width:1px;height:1px;opacity:0}
@@ -80,6 +81,9 @@ details.card>summary{font-size:18px;font-weight:600;cursor:pointer;min-height:32
   <div id="habitArea"><div class="row apart"><h2>到收盤的規律</h2><label class="field">用到幾點的走勢<select id="cut"><option value="30">09:30</option><option value="60">10:00</option><option value="90">10:30</option><option value="120" selected>11:00</option><option value="150">11:30</option><option value="180">12:00</option><option value="210">12:30</option><option value="240">13:00</option><option value="270">到目前為止</option></select></label></div>
   <div id="habit" class="card"></div>
   <button class="plain" id="dropHours" hidden>刪除 60分K 補的歷史</button></div>
+  <button class="plain" id="copyRun">複製記錄（貼給 Claude 檢討用）</button>
+  <p id="copyNote" class="muted" hidden></p>
+  <textarea id="copyBox" hidden rows="8" readonly></textarea>
   <button class="plain" id="remove">刪除這次分析</button>
 </section>
 
@@ -1559,7 +1563,7 @@ const RULES = {
 
   function run({ record, market, snap, flows, closes, index = {} }) {
     const { code, date, prev, open, curve } = record, last = curve.length - 1, back = (n) => root.HourK.shift(date, -n);
-    const out = { record, last, done: last >= 270, rows: [], close: [], gap: null, ma: null, missing: [] };
+    const out = { record, last, done: last >= 270, rows: [], close: [], gap: null, ma: null, peak: null, missing: [] };
     const reached = STOPS.map((m) => last >= m), px = STOPS.map((m) => (last >= m ? curve[m] : null));
     out.now = reached.lastIndexOf(true);
     const row = (label, cell, note) => { const cells = STOPS.map((_, i) => cell(i)); if (cells.some(Boolean)) out.rows.push({ label, cells, note }); };
@@ -1595,7 +1599,14 @@ const RULES = {
     };
     place(`收盤仍在昨收 ${prev} 的同一邊`, prev, "昨天收盤價");
     place(`收盤仍在開盤價 ${open} 的同一邊`, open, "今天開盤價");
-    if (reached[1]) out.close.push({ label: "當天最高價已經出現", cells: STOPS.map((_, i) => (i && reached[i] ? { word: "", by: odds(CLOSE, "當天的最高價已經出現", TIMES[i]) } : null)), actual: null });
+    // 這一條和上面幾列不是同一種東西：上面是「股價在哪一邊 → 收盤仍在同一邊」，
+    // 它則不看股價在哪一邊，講的是「最高價是不是已經過去了」。放在同一張表裡，
+    // 表格的說明（「％是收盤仍在同一邊的機率」）會套不到它，所以另外列一區。
+    if (reached[1]) out.peak = {
+      cells: STOPS.map((_, i) => (i && reached[i] ? { by: odds(CLOSE, "當天的最高價已經出現", TIMES[i]) } : null)),
+      // 收盤後才知道最高價實際出現在幾點；用走勢線自己的最高點，和表格其他數字同一個來源
+      at: out.done ? curve.indexOf(Math.max(...curve)) : null,
+    };
 
     // 前一日的 60分K：核對昨收，也是交易量、均價線規律的依據
     const eve = snap && snap.bars.filter((b) => b[0] === back(1));
@@ -2107,12 +2118,17 @@ const RULES = {
   });
 
   // 今日判讀：套用「規律與機率」裡今天符合條件的規律
-  function judgeCard(record, market, all, klines) {
+  // 判讀用的輸入。判讀卡和「複製記錄」都走這裡，兩邊算出來的才會一模一樣。
+  function judgeOf(record, market, all, klines) {
     const snaps = (load(SNAPS, {})[record.code] || []).filter((s) => s.bars.some((b) => b[0] === record.date) || s.to === HourK.shift(record.date, -1));
     // 剛好到當天的那一張優先；更晚的截圖也可以用來回頭看
     const snap = snaps.find((s) => s.to === record.date) || snaps.find((s) => s.to > record.date) || snaps[snaps.length - 1] || null;
-    const j = Judge.run({ record, market, snap, flows: load(FLOWS, {})[record.code], closes: Analysis.closeBook(all, klines, load(CLOSES, {}))[record.code] || {}, index: indexBook() });
-    const own = (by) => (by[record.code] ? `${record.name} ${odds(by[record.code])}` : ""), box = el("div", { className: "card notice judge" }, el("p", { className: "muted", textContent: "今日判讀" }));
+    return Judge.run({ record, market, snap, flows: load(FLOWS, {})[record.code], closes: Analysis.closeBook(all, klines, load(CLOSES, {}))[record.code] || {}, index: indexBook() });
+  }
+
+  function judgeCard(record, market, all, klines) {
+    const j = judgeOf(record, market, all, klines);
+    const own = (by) =>(by[record.code] ? `${record.name} ${odds(by[record.code])}` : ""), box = el("div", { className: "card notice judge" }, el("p", { className: "muted", textContent: "今日判讀" }));
     const word = (s) => (s > 0 ? "做多" : "做空"), at = j.now;
     box.append(el("h3", { textContent: `${record.name} ${record.code}：${at < 0 ? "10:00 以後的截圖才能判讀當沖方向" : `${Judge.TIMES[at]} 進場的判讀`}` }));
     if (at >= 0) {
@@ -2143,6 +2159,14 @@ const RULES = {
           ...j.close.map((r) => el("tr", {}, el("td", {}, r.label, r.actual ? el("small", { textContent: `當天實際收盤：${r.actual}` }) : null), ...r.cells.map(cell)))),
         el("p", { className: "muted", textContent: "「高於」「低於」是該時間點股價所在的那一邊，％是收盤仍在同一邊的機率。機率高，是因為漲跌多半已經走完，不代表之後會繼續漲或跌；能不能進場請看上一個表。" })));
     }
+    // 最高價這一條不看股價在哪一邊，和上面那張表不是同一種機率，所以另外一區、另外寫說明
+    if (j.peak) {
+      const cell = (c, i) => el("td", { className: i === at ? "now" : "" }, ...(c ? [el("b", { textContent: odds(pooled(c.by)) }), el("small", { textContent: own(c.by) })] : ["－"]));
+      box.append(el("div", { className: "rule" }, el("p", {}, el("b", { textContent: "當天最高價是不是已經過去了" }), "（不是進場訊號）"),
+        el("table", {}, el("tr", {}, ...["規律", ...Judge.TIMES].map((t) => el("th", { textContent: t }))),
+          el("tr", {}, el("td", {}, "到這個時間為止，當天最高價已經出現", j.peak.at === null ? null : el("small", { textContent: `當天實際：最高價出現在 ${clock(j.peak.at)}` })), ...j.peak.cells.map(cell))),
+        el("p", { className: "muted", textContent: "％是「之後到收盤都沒有更高」的機率。這一條和上面那張表不一樣，不看股價在昨收或開盤價的哪一邊，所以沒有「高於」「低於」。機率高只代表當天不太會再創新高，不代表之後會下跌，也不是叫你賣。10:00 太早，每一檔都沒到 65%，所以不列。" })));
+    }
     const lines = (rows) => rows.map(([l, by]) => el("div", { className: "odds" }, el("span", { textContent: l }), el("b", { textContent: odds(pooled(by)) }), own(by) ? el("span", { className: "muted", textContent: own(by) }) : null));
     const part = (title, ...rest) => box.append(el("div", { className: "rule" }, el("p", { textContent: title }), ...rest));
     if (j.gap) {
@@ -2160,6 +2184,51 @@ const RULES = {
     box.append(el("p", { className: "muted", textContent: "這是過去紀錄的機率，只解讀當天，由使用者自行決定，不是投資建議。" }));
     return box;
   }
+
+  // 把目前顯示的這一次分析整理成純文字，給使用者貼進對話。
+  // 盤中按一下就把當時的判讀鎖住了，收盤後才不會拿已知結果回頭「預測」。
+  function runText(run) {
+    if (!run) return "";
+    const date = run.date, all = withRun(run), klines = load(KLINES, []);
+    const a = Analysis.analyze(all, date, klines), list = a.codes.map((c) => a.by[c]);
+    const w = run.at && new Date(run.at), two = (n) => String(n).padStart(2, "0");
+    const head = ["短期走勢 app 記錄（盤中按下複製，判讀即鎖定）",
+      `分析時間：${date} ${w ? two(w.getHours()) + ":" + two(w.getMinutes()) : "不明"}`,
+      `走勢讀到：${list.length ? clock(lastMinute(run)) : "沒有個股"}`];
+    head.push(run.market ? `大盤：昨收 ${run.market.prev}、開 ${run.market.open}、當時 ${run.market.price}` : "大盤：沒有上傳");
+    const rows = ["", "#日期,截圖時間,進場時間,代號,名稱,昨收,開盤,當時價,當時最高,當時最低,方向,機率%,規律條數"], side = [];
+    for (const o of list) {
+      const r = o.record, j = judgeOf(r, run.market, all, klines), at = j.now, shot = clock(r.curve.length - 1);
+      const base = `${date},${shot},${at < 0 ? "未到10:00" : Judge.TIMES[at]},${r.code},${r.name},${r.prev},${r.open},${r.price},${r.high},${r.low}`;
+      if (at < 0) { rows.push(`${base},還不能判讀,,`); continue; }
+      const cells = j.rows.map((x) => x.cells[at]).filter(Boolean);
+      let any = false;
+      for (const s of [1, -1]) {
+        const p = cells.filter((c) => c.side === s).map((c) => pooled(c.by)).map(([x, y]) => Math.round(x / y * 100)).sort((x, y) => x - y);
+        if (!p.length) continue;
+        any = true;
+        rows.push(`${base},${s > 0 ? "做多" : "做空"},${p[0] === p[p.length - 1] ? p[0] : p[0] + "~" + p[p.length - 1]},${p.length}`);
+      }
+      if (!any) rows.push(`${base},沒有訊號,,0`);
+      // 這兩種不是進場訊號，另外附上，方便一起檢討
+      for (const c of j.close) { const cell = c.cells[at]; if (cell) side.push(`${r.name} ${c.label}：${cell.word} ${odds(pooled(cell.by))}`); }
+      if (j.peak && j.peak.cells[at]) side.push(`${r.name} 當天最高價已經出現：${odds(pooled(j.peak.cells[at].by))}`);
+    }
+    return head.concat(rows, side.length ? ["", "（以下不是進場訊號）"].concat(side) : []).join("\n");
+  }
+
+  $("copyRun").addEventListener("click", async () => {
+    const text = runText(shown), note = $("copyNote"), box = $("copyBox");
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      box.hidden = true; note.hidden = false; note.textContent = "已複製。打開 Claude 貼上就可以了。";
+    } catch {
+      // iPhone 上有時會擋剪貼簿，就把文字顯示出來讓使用者自己長按複製
+      box.hidden = false; box.value = text; box.focus(); box.select();
+      note.hidden = false; note.textContent = "沒辦法自動複製。請長按下面的文字，全選後複製。";
+    }
+  });
 
   // 使用者自訂的 11:00 規則
   // 做多靠股價漲、做空靠股價跌，所以損益是「方向 × 股價漲跌」。未扣交易成本。
