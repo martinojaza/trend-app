@@ -1032,10 +1032,14 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
     for (const k in need) if (!o[k]) o.problems.push(`${need[k]}讀不出來`);
     if (o.problems.length) return o;
     const label = R.readRow(R.boxGlyphs(img, 3, box[0] + 2, 111, box[1] - 1), root.GLYPHS, 8).map((t) => t.text).join("");
-    // 訊息要帶出兩邊實際讀到什麼。只說「不同」的話，使用者沒辦法分辨是真的不同（傳錯日期的圖），
-    // 還是其中一邊讀錯（例如標籤被截掉一位數）。讀不出來和讀錯是兩回事，分開講。
-    if (!NUMBER.test(label)) o.problems.push(`圖上昨收標籤讀不出來（讀到「${label}」，表格的昨收是 ${o.prev}）`);
-    else if (num(label) !== o.prev) o.problems.push(`昨收兩處不同（圖上標籤 ${num(label)}、表格 ${o.prev}）`);
+    // 這一行只是防呆，用來確認上面找到的藍框真的是昨收那一條，讀不出來不該擋掉整張圖。
+    // 藍底白字和表格、座標軸的深底彩字長得不一樣，字元樣板常常對不上：2026-12-30 實際讀到
+    // 「0011333」，正確是 38774.44，3→0、8→0、7→1、4→3 每一位都整齊地認錯，小數點也漏掉。
+    // 放行的理由：昨收的「數值」取自表格，藍框只提供「位置」，而位置接著會被格線重新校正
+    // （下面的 base），最後還要用表格的最高、最低去核對描出來的走勢線。那幾道檢查嚴格得多，
+    // 藍框若找錯地方，走勢線的高低點一定對不上，照樣會被擋。
+    // 所以只有「讀得出來、但和表格不同」才是真矛盾，才擋。
+    if (NUMBER.test(label) && num(label) !== o.prev) o.problems.push(`昨收兩處不同（圖上標籤 ${num(label)}、表格 ${o.prev}）`);
     if (o.high < Math.max(o.open, o.price) || o.low > Math.min(o.open, o.price)) o.problems.push(`開高低收互相矛盾（開 ${o.open}、最高 ${o.high}、最低 ${o.low}、指數 ${o.price}）`);
     if (o.problems.length) return o;
 
