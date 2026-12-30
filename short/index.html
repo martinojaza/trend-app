@@ -988,15 +988,24 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
     }
     return best && best[1] - best[0] > 600 && best[1] - best[0] < 900 ? best : null;
   }
-  // 昨收：左側藍底白字
+  // 昨收：左側藍底白字。
+  // 白字幾乎貼著左邊緣，x=2、4、6 這三個取樣點會打在數字的筆畫上，藍色的連續判斷因此被打斷，
+  // 原本的寫法只會抓到標籤的一小段。框一短，中心點 py 就偏，而 py 是整張圖刻度的起算點——
+  // 格線對刻度的容許誤差只有約 2.5 像素，偏 5 像素就沒有任何刻度對得上，整張圖作廢。
+  // （2026-12-30 實測：py 偏 5 像素 → 11 種刻度全部落空；py 正確 → 只有「每格 100 點」通過。
+  //  同一個原因也讓標籤文字讀成「0011333」——讀取範圍跟著框被切短，只看到數字上半部，
+  //  小數點在底部被切掉，所以讀出來沒有小數點。）
+  // 改法：容許文字造成的短暫中斷（最多 5 列），再用整段的頭尾當作框。
+  // 高度仍限制在 15～45 列，所以不會把不相干的藍色元件併進來。
   function prevBox(img, top, bottom) {
-    let start = -1;
+    let start = -1, end = -1, gap = 0;
+    const fits = () => end - start + 1 >= 15 && end - start + 1 <= 45;
     for (let y = top; y <= bottom; y++) {
       const ok = [2, 4, 6].filter((x) => { const [r, g, b] = img.at(x, y); return b > 180 && r < 60 && g < 60; }).length >= 2;
-      if (ok && start < 0) start = y;
-      if (!ok && start >= 0) { if (y - start >= 15 && y - start <= 45) return [start, y - 1]; start = -1; }
+      if (ok) { if (start < 0) start = y; end = y; gap = 0; }
+      else if (start >= 0 && ++gap > 5) { if (fits()) return [start, end]; start = -1; gap = 0; }
     }
-    return null;
+    return start >= 0 && fits() ? [start, end] : null;
   }
 
   // 格線：走勢下方的填色會把格線染色，所以用「比上下都亮」來找
