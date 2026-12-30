@@ -1032,8 +1032,11 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
     for (const k in need) if (!o[k]) o.problems.push(`${need[k]}讀不出來`);
     if (o.problems.length) return o;
     const label = R.readRow(R.boxGlyphs(img, 3, box[0] + 2, 111, box[1] - 1), root.GLYPHS, 8).map((t) => t.text).join("");
-    if (!NUMBER.test(label) || num(label) !== o.prev) o.problems.push("昨收的兩處數字不同");
-    if (o.high < Math.max(o.open, o.price) || o.low > Math.min(o.open, o.price)) o.problems.push("開高低收互相矛盾");
+    // 訊息要帶出兩邊實際讀到什麼。只說「不同」的話，使用者沒辦法分辨是真的不同（傳錯日期的圖），
+    // 還是其中一邊讀錯（例如標籤被截掉一位數）。讀不出來和讀錯是兩回事，分開講。
+    if (!NUMBER.test(label)) o.problems.push(`圖上昨收標籤讀不出來（讀到「${label}」，表格的昨收是 ${o.prev}）`);
+    else if (num(label) !== o.prev) o.problems.push(`昨收兩處不同（圖上標籤 ${num(label)}、表格 ${o.prev}）`);
+    if (o.high < Math.max(o.open, o.price) || o.low > Math.min(o.open, o.price)) o.problems.push(`開高低收互相矛盾（開 ${o.open}、最高 ${o.high}、最低 ${o.low}、指數 ${o.price}）`);
     if (o.problems.length) return o;
 
     // 刻度：格線等距，而且每一條都要是整數倍；用昨收的位置定出每一格代表幾點
