@@ -575,14 +575,16 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
     return end;
   }
 
-  function read(source) {
+  function read(source, want) {
     const img = R().pixels(source), table = findTable(img);
     if (!table) return { ok: false };
     const { a, b } = table, o = { ok: true, kind: "k", img, problems: [], date: table.date };
-    // 「日」分頁下方的藍線
-    let blue = 0;
-    for (let x = 10; x < 86; x += 4) if ([-5, -4, -3, -2, -1, 0, 1, 2].some((d) => { const p = img.at(x, Math.round(a - 78) + d); return p[2] > 140 && p[2] - p[0] > 80; })) blue++;
-    if (blue < 12) return { ok: false, error: "這不是日K線，請切到「日」再截圖。" };
+    // 分頁下方的藍線。每個分頁寬 93：日 x 2～93、週 x 95～186（量自 920 寬的截圖），
+    // 月照同一個間距推算是 188～279（還沒拿到月K截圖驗證過）
+    const underline = (x0, x1) => { let n = 0; for (let x = x0; x < x1; x += 4) if ([-5, -4, -3, -2, -1, 0, 1, 2].some((d) => { const p = img.at(x, Math.round(a - 78) + d); return p[2] > 140 && p[2] - p[0] > 80; })) n++; return n; };
+    o.span = underline(10, 86) >= 12 ? "日" : underline(102, 178) >= 12 ? "週" : underline(195, 271) >= 12 ? "月" : null;
+    // want 預設「日」，所以舊的呼叫端（短期走勢 app）行為不變
+    if (o.span !== (want || "日")) return { ok: false, span: o.span, error: o.span ? `這是${o.span}K線，請切到「${want || "日"}」再截圖。` : `這不是${want || "日"}K線，請切到「${want || "日"}」再截圖。` };
     o.crop = [100, Math.round(a - 394), 500, 144];
     const code = row(img, [168, a - 304, 312, a - 250], 12).filter((t) => t.err < 2.5).map((t) => t.text).join("");
     o.code = /^\d{4,6}$/.test(code) ? code : "";
@@ -1166,6 +1168,18 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
 const RULES = {
   period: "2026/9/18～12/24",
   stocks: [["2454", "聯發科"], ["3443", "創意"], ["6526", "達發"], ["2379", "瑞昱"], ["6285", "啟碁"]],
+  // 不看任何條件，單純在該時間點進場、抱到收盤的結果，當作進場規律的對照基準。
+  // 為什麼要有這個：統計期間大盤從約 47,000 跌到約 38,000，是空頭市場。在這種市況裡，
+  // 「做空到收盤會賺」本來就有五成多的機率，和規律的條件無關。所以一條做空規律顯示 60%，
+  // 可能完全沒有加分；一條做多規律顯示 46%，反而可能比不看條件還好。
+  // 只有「比基準多出來的部分」才是條件本身帶來的資訊，也才有機會在別的市況下還成立。
+  // [做空獲利天數, 總天數]；做多獲利天數 = 總天數 − 做空獲利天數（收盤與該時間點同價的日子極少，併入做多）。
+  // 算法：60分K 每一根的收盤當作該時間點的價格，13:30 那一根的收盤當作當天收盤，期間 2026/9/21～12/24。
+  base: {
+    "10:00": { 2454: [39, 64], 3443: [34, 64], 6526: [33, 64], 2379: [31, 64], 6285: [30, 64] },
+    "11:00": { 2454: [38, 64], 3443: [33, 64], 6526: [30, 64], 2379: [24, 64], 6285: [32, 64] },
+    "12:00": { 2454: [38, 64], 3443: [35, 64], 6526: [38, 64], 2379: [24, 64], 6285: [37, 64] },
+  },
   groups: [
     { title: "60分K 均價線", note: "時間都是開盤時間，不含收盤後和假日。一個交易日 4.5 小時，共 5 根：前 4 根各 60 分鐘，最後一根 30 分鐘。", rules: [
       { text: "60分K 的收盤價高於或低於均價60 達 5% 以上，在以下時間內，股價再碰到均價60（差距 1% 以內）的機率為", rows: [
@@ -2152,20 +2166,34 @@ const RULES = {
       for (const s of [1, -1]) {
         const p = cells.filter((c) => c.side === s).map((c) => pooled(c.by)).map(([a, b]) => Math.round(a / b * 100)).sort((a, b) => a - b);
         many[s] = p.length;
-        if (p.length) box.append(el("p", {}, el("b", { textContent: `${word(s)}：` }), `在 ${Judge.TIMES[at]} 進場，抱到收盤獲利的機率 ${p[0] === p[p.length - 1] ? p[0] : `${p[0]}～${p[p.length - 1]}`}%`,
-          el("small", { textContent: `${p.length} 條規律符合。各條彼此重疊（例如「跳空開低」和「跳空開低＋量」是同一個條件再切細），條數多不代表把握大。` })));
+        if (p.length) {
+          const b = baseline(Judge.TIMES[at], s, null);
+          box.append(el("p", {}, el("b", { textContent: `${word(s)}：` }), `在 ${Judge.TIMES[at]} 進場，抱到收盤獲利的機率 ${p[0] === p[p.length - 1] ? p[0] : `${p[0]}～${p[p.length - 1]}`}%`,
+            el("small", { textContent: `${p.length} 條規律符合。各條彼此重疊（例如「跳空開低」和「跳空開低＋量」是同一個條件再切細），條數多不代表把握大。` }),
+            b === null ? null : el("small", { textContent: `同一時間點不看任何條件就${word(s)}，基準是 ${b}%。要比這個數字明顯高，條件才算有用。` })));
+        }
       }
       // 多空同時觸發很常見（法人那兩列就必定一多一空），不講明的話兩行並排會看起來像互相打架
       if (many[1] && many[-1]) box.append(el("p", { className: "warn", textContent: `⚠ 今天多空訊號分歧：${many[1]} 條看多、${many[-1]} 條看空。機率高的那一邊不代表就該做那一邊——兩邊算的是不同條件下的不同日子，不能直接比大小。這種日子可以不做。` }));
     }
     if (j.rows.length) {
-      const cell = (c, i) => el("td", { className: i === at ? "now" : "" }, ...(c ? [el("b", { textContent: `${word(c.side)} ${odds(pooled(c.by))}` }), el("small", { textContent: own(c.by) })] : ["－"]));
+      // 機率單看絕對值會誤導：空頭市場裡做空的基準本來就高、做多的基準本來就低，
+      // 所以每一格多一行「比基準」，那才是條件自己帶來的部分
+      const cell = (c, i) => {
+        if (!c) return el("td", { className: i === at ? "now" : "" }, "－");
+        const vs = edgeText(c.by, Judge.TIMES[i], c.side, record.code);
+        return el("td", { className: i === at ? "now" : "" },
+          el("b", { textContent: `${word(c.side)} ${odds(pooled(c.by))}` }),
+          el("small", { textContent: own(c.by) }),
+          vs ? el("small", { textContent: vs }) : null);
+      };
       box.append(el("table", {}, el("tr", {}, ...["符合的規律", ...Judge.TIMES].map((t) => el("th", { textContent: t }))),
         ...j.rows.map((r) => el("tr", {}, el("td", {}, r.label, r.note ? el("small", { textContent: r.note }) : null), ...r.cells.map(cell))),
         // 這一列是股價本身的漲跌，不是損益。同一個表格裡可能同時有做多和做空的列，
         // 一個數字沒辦法同時當成兩邊的損益，所以標題寫明是「股價」，正負的意思由下面那段說明。
         ...(j.done ? [el("tr", {}, el("td", {}, "當天實際：到收盤的股價", el("small", { textContent: "不是損益" })), ...j.actual.map((v, i) => el("td", { className: i === at ? "now" : "", textContent: v === null ? "－" : sign(v) + "%" })))] : [])));
       box.append(el("p", { className: "muted", textContent: "在該時間點照這個方向，抱到收盤獲利（或走勢延續）的機率。大字是合計，小字是這一檔。低於 50% 代表過去照這個方向做，多半沒有獲利。未扣約 0.4% 的交易成本。各條規律彼此重疊，不能相乘或相加。最後一列是股價自己的漲跌，不是損益：做多要看到正數才是賺，做空要看到負數才是賺。" }));
+      box.append(el("p", { className: "muted", textContent: `「比基準」是和不看任何條件、單純在同一時間點進場抱到收盤相比，多出或少掉幾個百分點。統計期間（${RULES.period}）大盤從約 47,000 點跌到約 38,000 點，是空頭市場，光是做空到收盤就有五成多會賺，所以做空的機率看起來高、做多的看起來低，有一大部分是市況而不是條件帶來的。負數代表照這個條件做，比不看條件還差。` }));
     }
     if (j.mismatch) box.append(el("p", { className: "warn", textContent: `分時圖的昨收是 ${money(record.prev)}，但 60分K線圖上 ${j.mismatch.day} 收 ${money(j.mismatch.close)}，兩張圖可能不是同一天，請核對日期（除權息日除外）。` }));
     if (j.close.length) {
@@ -2222,7 +2250,7 @@ const RULES = {
     head.push(`走勢讀到：${clock(lastMinute(run))}`);
     if (run.ks && run.ks.length) head.push(`只有日K線圖、沒有分時圖的：${run.ks.map((c) => `${names[c] || c} ${c}`).join("、")}`);
     head.push(run.market ? `大盤：昨收 ${run.market.prev}、開 ${run.market.open}、當時 ${run.market.price}` : "大盤：沒有上傳（大盤方向的規律會算不出來）");
-    const rows = ["", "#日期,截圖時間,進場時間,代號,名稱,昨收,開盤,當時價,當時最高,當時最低,方向,機率%,規律條數"], side = [];
+    const rows = ["", "#日期,截圖時間,進場時間,代號,名稱,昨收,開盤,當時價,當時最高,當時最低,方向,機率%,規律條數"], side = [], detail = [];
     for (const o of list) {
       const r = o.record, j = judgeOf(r, run.market, all, klines), at = j.now, shot = clock(r.curve.length - 1);
       const base = `${date},${shot},${at < 0 ? "未到10:00" : Judge.TIMES[at]},${r.code},${r.name},${r.prev},${r.open},${r.price},${r.high},${r.low}`;
@@ -2236,11 +2264,27 @@ const RULES = {
         rows.push(`${base},${s > 0 ? "做多" : "做空"},${p[0] === p[p.length - 1] ? p[0] : p[0] + "~" + p[p.length - 1]},${p.length}`);
       }
       if (!any) rows.push(`${base},沒有訊號,,0`);
+      // 上面那兩行只有「合計機率」和「條數」，看不出是哪幾條規律在推，也看不出這一檔自己的數字。
+      // 2026-12-30 實際吃過虧：達發的「跳空開低→做空」本檔是 74%，但五檔合計只有 61%，
+      // 記錄裡就只剩 61%，事後完全無從查證是哪一條、有沒有該觸發的沒觸發。
+      const fired = j.rows.map((x) => [x.label, x.cells[at]]).filter(([, c]) => c);
+      if (fired.length) {
+        detail.push(`${r.name} ${r.code}　${Judge.TIMES[at]} 進場`);
+        for (const [label, c] of fired) {
+          const vs = edgeText(c.by, Judge.TIMES[at], c.side, r.code);
+          detail.push(`  ${c.side > 0 ? "做多" : "做空"}　${label}　合計 ${odds(pooled(c.by))}${c.by[r.code] ? `　本檔 ${odds(c.by[r.code])}` : "　本檔 無資料"}${vs ? `　${vs}` : ""}`);
+        }
+      }
       // 這兩種不是進場訊號，另外附上，方便一起檢討
-      for (const c of j.close) { const cell = c.cells[at]; if (cell) side.push(`${r.name} ${c.label}：${cell.word} ${odds(pooled(cell.by))}`); }
-      if (j.peak && j.peak.cells[at]) side.push(`${r.name} 當天最高價已經出現：${odds(pooled(j.peak.cells[at].by))}`);
+      const both = (by) => `合計 ${odds(pooled(by))}${by[r.code] ? `，本檔 ${odds(by[r.code])}` : "，本檔 無資料"}`;
+      for (const c of j.close) { const cell = c.cells[at]; if (cell) side.push(`${r.name} ${c.label}：${cell.word}，${both(cell.by)}`); }
+      if (j.peak && j.peak.cells[at]) side.push(`${r.name} 當天最高價已經出現：${both(j.peak.cells[at].by)}`);
     }
-    return head.concat(rows, side.length ? ["", "（以下不是進場訊號）"].concat(side) : []).join("\n");
+    return head.concat(rows,
+      side.length ? ["", "（以下不是進場訊號）"].concat(side) : [],
+      detail.length ? ["",
+        "（各條規律的明細。合計＝五檔合併後的數字，也就是上面那一行的機率來源；本檔＝這一檔自己的數字。兩者差很多時，以本檔為準。",
+        `　比基準＝和不看任何條件、單純在同一時間點進場抱到收盤相比，多出或少掉幾個百分點。統計期間（${RULES.period}）是空頭市場，做空的機率本來就偏高、做多偏低，負數代表照這個條件做比不看條件還差）`].concat(detail) : []).join("\n");
   }
 
   $("copyRun").addEventListener("click", async () => {
@@ -2345,6 +2389,10 @@ const RULES = {
   }
 
   // 日K線圖下方的量圖與 MACD：只描述當天的狀態
+  // 搶短期反彈（日K版）2026-12-31 關掉：使用者給的 20% 門檻在日K上不會出現
+  // （六檔九個多月、1032 個交易日 0 次，最深創意 -17.7%），降低門檻又測不出規律。
+  // 程式碼與驗證數字留在 長期走勢app/說明.txt，之後若訂出日K自己的門檻再加回來。
+
   function kFacts(k) {
     const out = [];
     if (k.volume) {
@@ -2446,6 +2494,32 @@ const RULES = {
   // 規律與機率：數字都在 rules.js，合計由各檔相加
   const odds = ([hit, total]) => (total ? Math.round(hit / total * 100) + "%" : "－");
   const pooled = (by) => Object.values(by).reduce((a, b) => [a[0] + b[0], a[1] + b[1]], [0, 0]);
+
+  // 進場規律的機率要和「不看條件」的基準比，才看得出條件本身有沒有加分。
+  // 統計期間是空頭市場，做空到收盤本來就有五成多會賺，所以一條做空規律顯示 60% 可能等於沒加分。
+  // 只用在進場訊號那張表：收盤位置、最高價、跳空回補、均價線算的是別種結果，沒有這個基準可比。
+  const ratio = ([hit, total]) => (total ? Math.round(hit / total * 100) : null);
+  const delta = (n) => (n > 0 ? "+" : n < 0 ? "−" : "±") + Math.abs(n);
+  // code 給 null 代表看五檔合計；side 大於 0 是做多
+  const baseline = (time, side, code) => {
+    const b = RULES.base && RULES.base[time];
+    if (!b) return null;
+    const [down, total] = code ? b[code] || [0, 0] : pooled(b);
+    return total ? ratio([side > 0 ? total - down : down, total]) : null;
+  };
+  const edge = (by, time, side, code) => {
+    const mine = code ? (by[code] ? ratio(by[code]) : null) : ratio(pooled(by));
+    const base = baseline(time, side, code);
+    return mine === null || base === null ? null : mine - base;
+  };
+  // 回傳像「比基準 合計 −11、本檔 +15」；兩邊都算不出來就回空字串
+  const edgeText = (by, time, side, code) => {
+    const parts = [];
+    const a = edge(by, time, side, null), b = edge(by, time, side, code);
+    if (a !== null) parts.push(`合計 ${delta(a)}`);
+    if (b !== null) parts.push(`本檔 ${delta(b)}`);
+    return parts.length ? `比基準 ${parts.join("、")}` : "";
+  };
   function showRules() {
     $("rulesNote").textContent = `統計自 ${RULES.stocks.map((s) => s[1]).join("、")} ${RULES.period} 的紀錄。大字是合計機率，小字是各股票的機率。`;
     $("rules").replaceChildren(...RULES.groups.map((g, i) => el("details", { className: "card", open: i === 0 }, el("summary", { textContent: g.title }),
