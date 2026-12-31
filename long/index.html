@@ -56,8 +56,10 @@ details.card>summary{font-size:18px;font-weight:600;cursor:pointer;min-height:32
   <ol>
     <li><b>大盤「加權指數」→ K線 → 日</b>（一張，各檔共用）</li>
     <li><b>個股 → K線 → 日</b>（每檔一張）</li>
+    <li><b>個股 → K線 → 週</b>（每檔一張，可不傳）——抓波段高點（判斷跌到哪個階段）和「搶中期反彈」。高點傳過就一直沿用；搶反彈那一項要當週的圖。</li>
+    <li><b>個股 → K線 → 月</b>（每檔一張，可不傳）——只用來判斷「搶長期反彈」。</li>
   </ol>
-  <p class="muted">兩種都<b>不要點圖</b>，也不要放大或往前滑，讓最右邊是最新的一天。請用原始截圖，不要用通訊軟體壓縮過的圖。</p>
+  <p class="muted">每一種都<b>不要點圖</b>，也不要放大或往前滑，讓最右邊是最新的一天（週K圖是最新的一週）。請用原始截圖，不要用通訊軟體壓縮過的圖。</p>
   <p id="status" role="status"></p>
 </div>
 
@@ -564,14 +566,16 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
     return end;
   }
 
-  function read(source) {
+  function read(source, want) {
     const img = R().pixels(source), table = findTable(img);
     if (!table) return { ok: false };
     const { a, b } = table, o = { ok: true, kind: "k", img, problems: [], date: table.date };
-    // 「日」分頁下方的藍線
-    let blue = 0;
-    for (let x = 10; x < 86; x += 4) if ([-5, -4, -3, -2, -1, 0, 1, 2].some((d) => { const p = img.at(x, Math.round(a - 78) + d); return p[2] > 140 && p[2] - p[0] > 80; })) blue++;
-    if (blue < 12) return { ok: false, error: "這不是日K線，請切到「日」再截圖。" };
+    // 分頁下方的藍線。每個分頁寬 93：日 x 2～93、週 x 95～186（量自 920 寬的截圖），
+    // 月照同一個間距推算是 188～279（還沒拿到月K截圖驗證過）
+    const underline = (x0, x1) => { let n = 0; for (let x = x0; x < x1; x += 4) if ([-5, -4, -3, -2, -1, 0, 1, 2].some((d) => { const p = img.at(x, Math.round(a - 78) + d); return p[2] > 140 && p[2] - p[0] > 80; })) n++; return n; };
+    o.span = underline(10, 86) >= 12 ? "日" : underline(102, 178) >= 12 ? "週" : underline(195, 271) >= 12 ? "月" : null;
+    // want 預設「日」，所以舊的呼叫端（短期走勢 app）行為不變
+    if (o.span !== (want || "日")) return { ok: false, span: o.span, error: o.span ? `這是${o.span}K線，請切到「${want || "日"}」再截圖。` : `這不是${want || "日"}K線，請切到「${want || "日"}」再截圖。` };
     o.crop = [100, Math.round(a - 394), 500, 144];
     const code = row(img, [168, a - 304, 312, a - 250], 12).filter((t) => t.err < 2.5).map((t) => t.text).join("");
     o.code = /^\d{4,6}$/.test(code) ? code : "";
@@ -1219,6 +1223,127 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
 })(typeof window === "undefined" ? globalThis : window);
 </script>
 <script>
+// 讀「投資先生」週K／月K線截圖：圖上出現過的最高價，以及表格上的開高低收與三條均價。
+// 用途是「止穩觀察」的階段判定（跌破高點 30%＝明顯跌勢、15%＝初跌階段）。
+// 日K圖一屏只有 40 幾天，波段高點多半落在圖外，所以高點要用週K圖。
+// 兩條路互相核對：
+//   ① 量K棒像素，換算價格軸 —— 一定算得出來，誤差約 ±1 格（這張圖實測 +0.21%）
+//   ② 圖上印的紅色最高價標籤，用字框 OCR —— 準確但斜體，讀得到才用
+// 兩者相差 2% 以內就採用 OCR 的準確值，否則用像素值。
+(function (root) {
+  "use strict";
+  const T = () => root.KLine.tools;
+
+  // K棒顏色，和 daily.js 同一組門檻
+  const body = ([r, g, b]) => (r - g > 70 && r - b > 45) || (g - r > 60 && g - b > 18 && b > 35);
+  const faint = ([r, g, b]) => (r - g > 30 && r - b > 15) || (g - r > 28 && g - b > 8 && b > 12);
+
+  // 圖上印的最高價／最低價標籤：整列亮紅或亮綠的字，連成一塊
+  // 回傳字框，之後掃K棒時要避開它們，不然標籤會被當成K棒
+  function tags(img, y0, y1) {
+    const find = (test) => {
+      const rows = [];
+      for (let y = y0; y < y1; y++) {
+        let n = 0, f = null, l = null;
+        for (let x = 60; x < img.w; x++) if (test(img.at(x, y))) { n++; if (f === null) f = x; l = x; }
+        if (n > 8) rows.push({ y, f, l });
+      }
+      const out = [];
+      let cur = null;
+      for (const r of rows) {
+        if (cur && r.y === cur.y1 + 1) { cur.y1 = r.y; cur.f = Math.min(cur.f, r.f); cur.l = Math.max(cur.l, r.l); }
+        else { cur = { y0: r.y, y1: r.y, f: r.f, l: r.l }; out.push(cur); }
+      }
+      return out.filter((o) => o.y1 - o.y0 >= 9 && o.y1 - o.y0 <= 26 && o.l - o.f >= 40 && o.l - o.f <= 260);
+    };
+    return { red: find((p) => p[0] > 200 && p[0] - p[1] > 90 && p[0] - p[2] > 90), green: find((p) => p[1] > 200 && p[1] - p[0] > 90) };
+  }
+
+  // 從 y0 往下找第一段連續 40 列幾乎全黑的區域，回傳它的上緣。
+  // 用途：沒有 MACD 圖時，量圖的下界（量K棒畫完之後、x 軸日期列之前的那段空白）。
+  function blankBelow(img, y0) {
+    const lit = (y) => { let n = 0; for (let x = 60; x < img.w; x += 4) { const p = img.at(x, y); if (p[0] + p[1] + p[2] > 120) n++; } return n; };
+    let run = 0;
+    for (let y = y0; y < img.h; y++) {
+      if (lit(y) <= 1) { if (++run >= 40) return y - run + 1; } else run = 0;
+    }
+    return img.h - 80;
+  }
+
+  function read(source, span) {
+    const o = root.KLine.read(source, span || "週");
+    if (!o.ok) return o;
+    const img = o.img, { gridLines, fitAxis, textBands, findBars, row } = T(), fail = (t) => ({ ...o, ok: false, problems: [t] });
+    // 表格下緣：和 daily.js 同一套
+    const table = gridLines(img, Math.round(img.h * 0.15), Math.round(img.h * 0.6), 6, 840, 0.85);
+    const above = (y, n) => table.some((a) => y - a >= 66 * n && y - a <= 80 * n);
+    const b = table.find((y) => above(y, 1) && above(y, 2));
+    if (!b) return fail("表格的位置找不到");
+    const bands = textBands(img, b + 200);
+    if (!bands.length) return fail("找不到量圖");
+    // 月K圖（至少佳能 2374 這張）只有 K線＋成交量兩區，沒有 MACD；
+    // 週K圖則是三區。沒有 MACD 時，量圖的下界改用「量圖下方第一段空白」來找。
+    const [vol, osc] = bands.length >= 2 ? bands : [bands[0], [blankBelow(img, bands[0][1] + 60), 0]];
+    const lines = gridLines(img, Math.round(b + 40), vol[0] - 20, 60, 890, 0.6), axis = fitAxis(img, lines);
+    if (!axis) return fail("K線圖的刻度讀不出來");
+    const top = Math.round(b + 40), bottom = Math.round(Math.max(...lines));
+    // K棒的 x 範圍借量圖來定，和 kline.js 一樣
+    const bars = findBars(img, vol[1] + 20, osc[0] - 10);
+    if (!bars || bars.length < 10) return fail("K線圖的K棒讀不出來");
+
+    // 找標籤要從比K棒區更上面開始：最高價標籤可能貼在最上面那條格線上方，
+    // 只掃 K棒區會把它切掉一半，剩下的紅字就被當成K棒（智易 220.00 踩過這個坑）
+    const lab = tags(img, Math.round(b) + 10, bottom), boxes = [...lab.red, ...lab.green];
+    const masked = (x, y) => boxes.some((q) => x >= q.f - 3 && x <= q.l + 3 && y >= q.y0 - 3 && y <= q.y1 + 3);
+    // 每根K棒由上往下找第一個K棒像素，整張圖最上面的那個就是最高價
+    let hit = null;
+    for (const [x0, x1] of bars) {
+      for (let y = top; y < bottom; y++) {
+        let on = false;
+        for (let x = x0; x <= x1 && !on; x++) {
+          if (masked(x, y)) continue;
+          on = body(img.at(x, y)) || [-1, 0, 1].filter((d) => faint(img.at(Math.min(img.w - 1, Math.max(0, x + d)), y))).length >= 2;
+        }
+        if (on) { if (hit === null || y < hit) hit = y; break; }
+      }
+    }
+    if (hit === null) return fail("K線圖上找不到K棒");
+    const 像素 = axis.price(hit);
+
+    // 圖上印的最高價標籤：字框是量出來的，照著推框 OCR 才穩（框抓太寬會把 0 讀成 9）
+    //
+    // 擋誤判的方法 2026-12-31 改了。原本靠 OCR 的 err（門檻 1.0），因為斜體的 5 常被讀成 6
+    // （中磊 115→116、啟碁 336.5→336.6、創意 8750→8760，err 1.07～1.30，
+    // 而讀對的三張是 0.60、0.62、0.85）。但佳能月K 的「107.00」讀對了卻是 err 1.42，
+    // 可見 err 分不開對錯，門檻訂死只會兩頭落空。
+    //
+    // 改成和像素值核對，門檻從 2% 收到 0.3%。像素法實測誤差都在 0.15% 以內
+    // （0.08、0.10、0.12、0.13%），所以 0.3% 之外的 OCR 值一定是讀錯的。
+    // 用這條規則回頭看那三個誤判：中磊 116 離像素 0.75% → 擋掉（它是唯一會造成真正誤差的）；
+    // 啟碁 336.6 和創意 8760 離像素只有 0.05%、0.01% → 仍會通過，但造成的誤差分別是
+    // 0.03%、0.11%，比像素法自己的誤差還小，無所謂。
+    let 標籤 = null;
+    for (const q of lab.red) {
+      const t = row(img, [q.f - 6, q.y0 - 5, q.l + 8, q.y1 + 6]).filter((z) => z.err < 2.0);
+      if (t.length !== 1 || !/^\d[\d,]*(\.\d+)?$/.test(t[0].text)) continue;
+      const v = T().num(t[0].text);
+      if (v > 0 && Math.abs(v - 像素) / 像素 <= 0.003) { 標籤 = v; break; }
+    }
+    // 表格上的均價5／20／60 是週線的（日K圖那三格是 5／10／30，位置一樣，所以 kline.js
+    // 讀到的 ma5/ma10/ma30 在這裡分別是 均價5／均價20／均價60）
+    return { ok: true, span: span || "週", code: o.code, index: !!o.index, date: o.date,
+      open: o.open, high: o.high, low: o.low, close: o.close,
+      ma5: o.ma5, ma20: o.ma10, ma60: o.ma30,
+      top: 標籤 === null ? 像素 : 標籤, 準確: 標籤 !== null, 像素, 標籤, 根數: bars.length, 週數: bars.length, crop: o.crop, img, problems: [], notes: [] };
+  }
+
+  // 月K 走同一套：表格、刻度、K棒、最高價標籤的版面都一樣，只有分頁不同。
+  // 還沒拿到月K截圖驗證過。
+  root.Weekly = { read: (s) => read(s, "週") };
+  root.Monthly = { read: (s) => read(s, "月") };
+})(typeof window === "undefined" ? globalThis : window);
+</script>
+<script>
 // 8 條長期規律：判斷每一天收盤後符不符合、之後結果如何。機率來自 長期規律/說明.txt（2026/3/5～12/24，六檔）。
 (function (root) {
   "use strict";
@@ -1235,6 +1360,8 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
     { id: 8, type: "later", days: 5, all: 80, up: 95, down: 65, when: "收盤低於前 20 個交易日的所有收盤，而且當天成交量大於前 20 日均量", then: "5 個交易日後的收盤比當天高", more: "這 5 個交易日內，中位會再跌約 5.5%。對照：同樣創新低但成交量小於均量時，機率為 58%。" },
   ];
   const has = (...v) => v.every((x) => x !== null && x !== undefined);
+  // 百分比門檻比大小時的容許誤差：剛好踩在門檻上時，浮點數可能差 1e-14
+  const EPS = 1e-9;
   const pct = (a, b) => (a / b - 1) * 100;
 
   // 第 i 天符不符合每一條。unit＝圖上一個像素的價差：差距小於它時標示「很接近」。
@@ -1288,6 +1415,144 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
     return { left, at };
   }
 
+  // 扣抵值＝均價線下一個交易日要丟掉的那個舊收盤價。
+  // 丟掉的比補進來的大，平均一定變小，所以扣抵值高於現價 → 均價30 必定下彎；低於 → 必定上揚。
+  // 這是算術恆等式，不是規律：它說的是均價30 這條線的走向，不是股價的走向。
+  // 回傳接下來 n 個交易日的 [{扣抵掉哪一天, 扣抵值, 當天移動, 累計移動, 預估均價30}]，
+  // 算的是「收盤一直停在今天這個價位」的情況。
+  // 均價30 的起點用截圖表格上的數字（準確值），只有移動量由圖上讀到的舊收盤推算。
+  function offset(bars, ma30, n = 5, len = 30) {
+    const last = bars.length - 1;
+    if (last < 0) return null;
+    const px = bars[last].c;
+    if (!has(px, ma30) || bars.length < len) return null;
+    const out = [];
+    let sum = 0;
+    for (let k = 0; k < n; k++) {
+      const q = bars[last - len + 1 + k];
+      if (!q || !has(q.c)) break;
+      const step = (px - q.c) / len;
+      sum += step;
+      out.push({ d: q.d, drop: q.c, guess: !!q.guess, step, total: sum, ma: ma30 + sum });
+    }
+    return out.length ? out : null;
+  }
+
+  // ---- 止穩觀察 ----
+  // 不做機率預判，只把現況算出來當提醒。四項的門檻放在這裡，要調就改這幾個數字。
+  // 「出量」的定義由使用者給：當日成交量達前一日的 150% 以上。
+  const WATCH = { 扣抵: 3, 乖離: -3, 未出量: 5, 十字線: 1, 至少幾項: 2, 明顯跌勢: 30, 初跌: 15, 搶反彈乖離: 20 };
+
+  // 從第 from 天往回數，數到不符合或資料不足為止。test 回 null＝資料不足。
+  // unknown＝一天都沒數到，而且原因是資料不足，不是今天不符合。兩者要分開講。
+  function streak(from, test) {
+    let n = 0, unknown = false;
+    for (let i = from; i >= 0; i--) {
+      const r = test(i);
+      if (r === null) { unknown = n === 0; break; }
+      if (r !== true) break;
+      n++;
+    }
+    return { n, unknown };
+  }
+
+  // 一根K棒是不是十字線：上下影線都要有，實體不超過全距的 20%，而且當天要有實際振幅
+  function cross(q) {
+    if (!has(q.o, q.h, q.l, q.c) || q.h <= q.l) return null;
+    const rng = q.h - q.l;
+    return Math.abs(q.c - q.o) <= rng * 0.2 && q.h > Math.max(q.o, q.c) && Math.min(q.o, q.c) > q.l && rng / q.c >= 0.01;
+  }
+
+  // 回傳四項現況。len＝均價30 的天數；unit>0 表示數字由圖讀出，量柱太矮時不判斷。
+  function watch(stock, len = 30) {
+    const bars = stock.bars, last = bars.length - 1, unit = stock.unit, px = stock.close;
+    // ① 扣抵值一天比一天低。第 i 天的扣抵值＝均價30 下一天要丟掉的那個收盤
+    const dropAt = (i) => (i - len + 1 >= 0 && bars[i - len + 1] ? bars[i - len + 1].c : null);
+    const drop = streak(last, (i) => { const a = dropAt(i), b = dropAt(i - 1); return has(a, b) ? a < b : null; });
+    // ② 離均價5 幾 %。截圖上有均價5 就用它，沒有就拿最後五天的收盤算
+    let ma5 = stock.ma5;
+    if (!has(ma5)) {
+      const z = bars.slice(-5).map((q) => q.c);
+      ma5 = z.length === 5 && z.every((v) => has(v)) ? z.reduce((s, v) => s + v, 0) / 5 : null;
+    }
+    const far = has(ma5, px) ? (px / ma5 - 1) * 100 : null;
+    // ③ 連續幾天未出量。量柱是像素高度，比值仍然有效，但太矮就分不出來
+    const vol = streak(last, (i) => {
+      const a = bars[i], b = bars[i - 1];
+      if (!a || !b || !has(a.v, b.v)) return null;
+      if (unit > 0 && b.v < 8) return null;
+      return a.v < b.v * 1.5;
+    });
+    // ④ 連續幾天出現十字線
+    const doji = streak(last, (i) => cross(bars[i]));
+    const hit = { 扣抵: drop.n >= WATCH.扣抵, 乖離: has(far) && far <= WATCH.乖離, 未出量: vol.n >= WATCH.未出量, 十字線: doji.n >= WATCH.十字線 };
+    return { drop, far, ma5, vol, doji, hit, count: Object.values(hit).filter(Boolean).length, WATCH };
+  }
+
+  // 跌到哪個階段了。使用者的規則（2026-12-31 改）：
+  //   收盤跌破週K圖上最高價 30% 以上　　　　→ 明顯跌勢，止穩訊號成立
+  //   收盤第一次跌破週K圖上最高價 15% 以上 → 初跌階段，訊號不成立，不能當搶反彈
+  // 高點要用週K圖：日K圖一屏只看得到 40 幾天，真正的波段高點多半落在圖外。
+  // 週K截圖的判讀還沒做（kline.js 只收日K），所以 stock.weekly 還是空的，
+  // 暫時退回用日K圖上的最高價，來源會標在報告裡。接上之後只要填 stock.weekly.top。
+  // ok＝訊號可以顯示。名稱是要印在報告上的字。
+  function stage(stock) {
+    const bars = stock.bars, px = stock.close, W = WATCH;
+    const week = stock.weekly && has(stock.weekly.top) ? stock.weekly : null;
+    const highs = bars.map((q) => (has(q.h) ? q.h : q.c));
+    const seen = highs.filter((v) => has(v));
+    const 來源 = week ? "週K圖" : "日K圖";
+    const 範圍 = week ? `${week.週數} 週` : `${bars.length} 個交易日`;
+    const top = week ? week.top : seen.length ? Math.max(...seen) : null;
+    const nil = (名稱) => ({ ok: false, 名稱, dd: null, top: null, 來源, 範圍, since: null, 第一次: null });
+    if (!has(top, px)) return nil("跌幅：圖上的價位讀不出來，判不出階段");
+    const dd = (top - px) / top * 100;
+    // 第一次跌破初跌門檻是哪一天。高點取自日K圖時，從那根最高的K棒之後才算起；
+    // 取自週K圖時，高點在日K圖之外，所以從日K圖的第一天算起。
+    const line = top * (1 - W.初跌 / 100);
+    const from = Math.max(0, week ? 0 : highs.indexOf(top));
+    let since = null, 第一次 = null, 更早 = false;
+    for (let i = from; i < bars.length; i++) {
+      if (has(bars[i].c) && bars[i].c <= line) { since = bars[i].d; 第一次 = bars.length - 1 - i; break; }
+    }
+    // 日K圖的第一天就已經在門檻之下：真正第一次跌破是在這張圖之前，日期講不出來
+    if (since !== null && from === 0 && bars[0].c <= line) { 更早 = true; since = null; 第一次 = null; }
+    const out = { dd, top, 來源, 範圍, since, 第一次, 更早, 門檻: line };
+    // 門檻用 EPS 放寬：剛好 30.0% 時浮點數可能算成 29.999999999999996
+    if (dd >= W.明顯跌勢 - EPS) return { ok: true, 名稱: "明顯跌勢", ...out };
+    if (dd >= W.初跌 - EPS) return { ok: false, 名稱: "初跌階段", ...out };
+    return { ok: false, 名稱: `還沒跌破高點 ${W.初跌}%`, ...out };
+  }
+
+  // 搶反彈（使用者 2026-12-31 給的）：
+  //   ① 收盤跌破均價5（該週期的短期均線）
+  //   ② 乖離均價5 達 20%
+  //   ③ 當根最低碰到下方的長期均線
+  // 三個都成立 → 容易反彈，可搶反彈（做多）。
+  // 2026-12-31 使用者再指定：三種週期都適用，提醒的字不同——
+  //   日K→搶短期反彈、週K→搶中期反彈、月K→搶長期反彈。
+  // 三條均線在各週期的名稱不同：日K 是均價5／10／30，週K 和月K 是均價5／20／60。
+  // 全部用表格上印出來的數字算，不靠讀圖，所以這幾個數值是準確值。
+  // 注意：要用「這一根」的圖（今天的日K、這一週的週K、這個月的月K）。
+  const SPAN = {
+    日: { 名: "搶短期反彈", 長線: [["均價10", "ma10"], ["均價30", "ma30"]], 單位: "當天" },
+    週: { 名: "搶中期反彈", 長線: [["均價20", "ma20"], ["均價60", "ma60"]], 單位: "當週" },
+    月: { 名: "搶長期反彈", 長線: [["均價20", "ma20"], ["均價60", "ma60"]], 單位: "當月" },
+  };
+  function bounce(w, span) {
+    const S = SPAN[span || "週"];
+    if (!S || !w || !has(w.close, w.ma5)) return null;
+    const far = (w.close / w.ma5 - 1) * 100;
+    const 破 = w.close < w.ma5;
+    const 夠深 = far <= -WATCH.搶反彈乖離 + EPS;
+    // 「下方」長期均線＝位置在均價5 之下的那幾條；碰到＝這一根的最低價已經觸及或跌破
+    const longs = S.長線.map(([n, k]) => [n, w[k]]).filter(([, v]) => has(v) && v < w.ma5);
+    const 碰到 = has(w.low) ? longs.filter(([, v]) => w.low <= v) : [];
+    const 可判 = has(w.low) && longs.length > 0;
+    return { span: span || "週", 名: S.名, 單位: S.單位, far, 破, 夠深, 碰到: 碰到.map(([n]) => n), longs, 可判,
+      ok: 破 && 夠深 && 碰到.length > 0, date: w.date, close: w.close, ma5: w.ma5, low: w.low };
+  }
+
   // 把大盤的收盤對齊到個股的每一天：index＝{date, bars}
   function align(bars, index) {
     if (!index) return null;
@@ -1312,7 +1577,7 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
     }).filter((g) => g.rows.length);
     return { today, before };
   }
-  root.Signals = { LIST, check, follow, align, scan };
+  root.Signals = { LIST, check, follow, align, scan, offset, watch, stage, bounce, SPAN, WATCH };
 })(typeof window === "undefined" ? globalThis : window);
 </script>
 <script>
@@ -1320,7 +1585,7 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
   "use strict";
   const $ = (id) => document.getElementById(id);
   const RUNS = "long-term-runs";
-  let picked = [], pickedIndex = null, shown = null;
+  let picked = [], pickedIndex = null, pickedWeek = [], pickedMonth = [], shown = null;
 
   const load = () => { try { return JSON.parse(localStorage.getItem(RUNS)) || []; } catch { return []; } };
   const store = (runs) => localStorage.setItem(RUNS, JSON.stringify(runs));
@@ -1343,7 +1608,7 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
     const files = [...e.target.files], failed = [];
     e.target.value = "";
     if (!files.length) return;
-    picked = [], pickedIndex = null;
+    picked = [], pickedIndex = null, pickedWeek = [], pickedMonth = [];
     for (const [i, file] of files.entries()) {
       $("status").textContent = `讀取中 ${i + 1}／${files.length}…`;
       await new Promise((r) => setTimeout(r));
@@ -1353,7 +1618,16 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
         img.src = url;
         await img.decode();
         const r = Daily.read(img);
-        if (!r.ok) failed.push(`${file.name}：這張不是日K線圖。請用「投資先生」的 K線 → 日。`);
+        // 週K圖只用來抓波段高點，走另一條判讀
+        if (!r.ok && (r.span === "週" || r.span === "月")) {
+          const 月 = r.span === "月", into = 月 ? pickedMonth : pickedWeek;
+          const wk = 月 ? Monthly.read(img) : Weekly.read(img);
+          if (!wk.ok) failed.push(`${file.name}：${r.span}K線圖${(wk.problems || []).join("、") || "讀不出來"}。請不要點圖或放大，重新截圖。`);
+          else if (wk.index) failed.push(`${file.name}：這是大盤的${r.span}K線圖，用不到，請傳個股的。`);
+          else if (!wk.code) failed.push(`${file.name}：${r.span}K線圖讀不到股票代號`);
+          else { const k = into.findIndex((p) => p.code === wk.code); if (k < 0) into.push(wk); else into[k] = wk; }
+        }
+        else if (!r.ok) failed.push(`${file.name}：這張不是日K線圖。請用「投資先生」的 K線 → 日。`);
         else if (r.problems.length || !r.bars) failed.push(`${file.name}：${(r.problems.join("、") || "讀不出來").replace(/，?請不要點圖、?重新截圖/, "")}。這張不採用；請不要點圖或放大，重新截圖。`);
         else if (r.index) { if (!pickedIndex || r.date > pickedIndex.date) pickedIndex = r; }
         else if (!r.code) failed.push(`${file.name}：讀不到股票代號`);
@@ -1361,18 +1635,22 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
       } catch { failed.push(`${file.name}：無法開啟或讀取這張圖`); }
       URL.revokeObjectURL(url);
     }
-    $("status").replaceChildren(`讀到個股 ${picked.length} 檔、大盤 ${pickedIndex ? 1 : 0} 張。`, ...failed.map((t) => el("div", { className: "warn", textContent: t })));
+    $("status").replaceChildren(`讀到個股 ${picked.length} 檔、大盤 ${pickedIndex ? 1 : 0} 張${pickedWeek.length ? `、週K ${pickedWeek.length} 張` : ""}${pickedMonth.length ? `、月K ${pickedMonth.length} 張` : ""}。`, ...failed.map((t) => el("div", { className: "warn", textContent: t })));
     showConfirm();
-    if (picked.length || pickedIndex) $("confirm").scrollIntoView({ behavior: "smooth" });
+    if (picked.length || pickedIndex || pickedWeek.length) $("confirm").scrollIntoView({ behavior: "smooth" });
   });
 
-  const dateOf = () => [...picked, ...(pickedIndex ? [pickedIndex] : [])].map((r) => r.date).sort().pop();
+  const dateOf = () => [...picked, ...(pickedIndex ? [pickedIndex] : [])].map((r) => r.date).sort().pop() || load().map((r) => r.date).sort().pop();
   // 同一天已經傳過的大盤圖可以沿用
   const savedIndex = (date) => { const run = load().find((r) => r.date === date && r.index); return run ? run.index : null; };
+  // 之前存過的週K高點可以一直沿用：往回找最後一次存到這一檔的
+  const savedWeek = (code) => { for (const r of [...load()].reverse()) { const s = (r.stocks || []).find((x) => x.code === code && x.weekly); if (s) return s.weekly; } return null; };
+  const savedMonth = (code) => { for (const r of [...load()].reverse()) { const s = (r.stocks || []).find((x) => x.code === code && x.monthly); if (s) return s.monthly; } return null; };
   function showConfirm() {
     const all = [...(pickedIndex ? [pickedIndex] : []), ...picked];
-    $("confirm").hidden = !all.length;
-    if (!all.length) return;
+    const extra = pickedWeek.length + pickedMonth.length;
+    $("confirm").hidden = !all.length && !extra;
+    if (!all.length && !extra) return;
     $("cards").replaceChildren(...all.map((r) => {
       const [x, y, w, h] = r.crop, crop = el("canvas", { className: "crop", width: w, height: h });
       crop.getContext("2d").drawImage(r.img.canvas, x, y, w, h, 0, 0, w, h);
@@ -1384,13 +1662,32 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
           el("li", { textContent: `最近五日收盤（前幾日由圖讀出，約略值）：${r.bars.slice(-5).map((q) => (q.c === null ? "？" : money(q.c))).join(" → ")}` }),
           el("li", { textContent: `讀到 ${short(r.bars[0].d)}～${short(r.date)}，共 ${r.bars.length} 個交易日` }), r.notes.map((t) => el("li", { className: "muted", textContent: t }))),
         el("button", { className: "plain", textContent: "不要這一張", onclick: () => { if (r === pickedIndex) pickedIndex = null; else picked = picked.filter((p) => p !== r); showConfirm(); } }));
+    }), ...[...pickedWeek, ...pickedMonth].map((wk) => {
+      // 量詞：「一週／41 週／這一週」但「一個月／41 個月／這個月」
+      const 月 = wk.span === "月", 單位 = 月 ? "月" : "週";
+      const 一 = 月 ? "一個月" : "一週", 幾 = 月 ? "個月" : "週", 這 = 月 ? "這個月" : "這一週";
+      const [x, y, w, h] = wk.crop, crop = el("canvas", { className: "crop", width: w, height: h });
+      crop.getContext("2d").drawImage(wk.img.canvas, x, y, w, h, 0, 0, w, h);
+      crop.setAttribute("role", "img");
+      crop.setAttribute("aria-label", "截圖上的名稱與數字");
+      return el("div", { className: "card" }, crop,
+        el("h3", { textContent: `${nameOf(wk.code)} ${wk.code} ${單位}K線，最新${一} ${wk.date}` }),
+        el("ul", {}, el("li", { textContent: `圖上最高價 ${money(+wk.top.toFixed(2))}${wk.準確 ? "（取自圖上印的紅色標籤）" : "（由K棒位置換算，約略值）"}` }),
+          el("li", { textContent: `讀到 ${wk.根數} ${幾}` }),
+          el("li", { textContent: `${這}：開 ${money(wk.open)}、高 ${money(wk.high)}、低 ${money(wk.low)}、收 ${money(wk.close)}` }),
+          el("li", { textContent: `均價5 ${money(wk.ma5)}、均價20 ${money(wk.ma20)}、均價60 ${money(wk.ma60)}` }),
+          el("li", { className: "muted", textContent: 月 ? "用來判斷「搶長期反彈」。波段高點只採週K圖的。" : "用來判斷跌到哪個階段（波段高點）和「搶中期反彈」。" })),
+        el("button", { className: "plain", textContent: "不要這一張", onclick: () => { pickedWeek = pickedWeek.filter((p) => p !== wk); pickedMonth = pickedMonth.filter((p) => p !== wk); showConfirm(); } }));
     }));
     const date = dateOf(), old = picked.filter((r) => r.date !== date), notes = [];
     if (old.length) notes.push(`${old.map((r) => nameOf(r.code)).join("、")} 的日期比其他圖舊，請重新截圖。`);
     if (pickedIndex && pickedIndex.date !== date) notes.push("大盤圖的日期比個股舊，請重新截圖。");
+    if (!notes.length && !picked.length && extra && !date) notes.push("只有週K／月K圖還不能分析，請一起傳個股的日K圖。");
     if (!notes.length && !pickedIndex && !savedIndex(date)) notes.push("還沒有這一天的大盤日K線圖，「大盤急跌」那一條會無法判斷；之後補傳也可以。");
+    const 落單 = [...pickedWeek, ...pickedMonth].filter((wk) => !picked.some((r) => r.code === wk.code) && !load().some((r) => (r.stocks || []).some((x) => x.code === wk.code)));
+    if (落單.length) notes.push(`${[...new Set(落單.map((wk) => nameOf(wk.code)))].join("、")} 只有週K／月K圖，還沒有日K圖，這一檔不會出現在報告裡。`);
     $("blocked").textContent = notes.join("");
-    $("save").disabled = old.length > 0 || !!(pickedIndex && pickedIndex.date !== date);
+    $("save").disabled = old.length > 0 || !!(pickedIndex && pickedIndex.date !== date) || (!picked.length && !pickedIndex && !date);
   }
 
   // ---- 儲存：同一天的截圖合併成一次分析，新的一天會把前一次封存 ----
@@ -1401,13 +1698,24 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
     const slim = (r, keys) => r.bars.map((q) => Object.fromEntries(keys.filter((k) => q[k] !== undefined && q[k] !== false).map((k) => [k, tidy(q[k])])));
     const runs = load(), run = runs.find((r) => r.date === date) || { date, stocks: [], index: null };
     run.at = Date.now();
+    // 週K高點：這次有傳就用新的，沒傳就沿用之前存過的（高點不會每週變）
+    const keepWeek = (wk) => ({ top: tidy(wk.top), 根數: wk.根數, 週數: wk.根數, date: wk.date, 準確: wk.準確, open: wk.open, high: wk.high, low: wk.low, close: wk.close, ma5: wk.ma5, ma20: wk.ma20, ma60: wk.ma60 });
+    const weekOf = (code) => { const wk = pickedWeek.find((w) => w.code === code); return wk ? keepWeek(wk) : savedWeek(code); };
+    const monthOf = (code) => { const mk = pickedMonth.find((w) => w.code === code); return mk ? keepWeek(mk) : savedMonth(code); };
     for (const r of picked) {
-      const stock = { code: r.code, name: nameOf(r.code), unit: r.unit, close: r.close, ma30: r.ma30, partial, bars: slim(r, ["d", "o", "h", "l", "c", "v", "m30", "guess", "masked", "exact", "times"]) };
+      const stock = { code: r.code, name: nameOf(r.code), unit: r.unit, close: r.close, ma5: r.ma5, ma10: r.ma10, ma30: r.ma30, partial, weekly: weekOf(r.code), monthly: monthOf(r.code), bars: slim(r, ["d", "o", "h", "l", "c", "v", "m30", "guess", "masked", "exact", "times"]) };
+      if (!stock.weekly) delete stock.weekly;
+      if (!stock.monthly) delete stock.monthly;
       run.stocks = run.stocks.filter((s) => s.code !== r.code).concat(stock);
+    }
+    // 只補傳週K／月K圖時，把它併到這一次分析裡已經有的那一檔
+    for (const wk of [...pickedWeek, ...pickedMonth]) {
+      const s = run.stocks.find((x) => x.code === wk.code);
+      if (s && !picked.some((r) => r.code === wk.code)) s[wk.span === "月" ? "monthly" : "weekly"] = keepWeek(wk);
     }
     if (pickedIndex) run.index = { date: pickedIndex.date, partial, bars: slim(pickedIndex, ["d", "c"]) };
     try { store(runs.filter((r) => r !== run).concat(run).sort((a, b) => (a.date < b.date ? -1 : 1))); } catch { $("blocked").textContent = "儲存空間不足或瀏覽器不允許儲存，請先刪除較舊的封存。"; return; }
-    picked = [], pickedIndex = null;
+    picked = [], pickedIndex = null, pickedWeek = [], pickedMonth = [];
     $("confirm").hidden = true;
     $("status").textContent = "";
     show(date);
@@ -1451,12 +1759,99 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
     for (const t of items) groups.set(t.rule.when, [...(groups.get(t.rule.when) || []), t]);
     return [...groups.values()].sort((a, b) => (a[0].rule.id === 5 || a[0].rule.id === 6) - (b[0].rule.id === 5 || b[0].rule.id === 6));
   }
+  // 均價30 接下來會往哪走。扣抵值是算術，不是規律，所以這一段不給機率。
+  const WHAT30 = "均價30＝過去 30 個交易日（含今天）收盤價的平均，全部是已經發生的價格。不是未來 30 天的平均，也不是 30 小時——短期走勢 app 的均價5／20／60 看的是 60分K，那才是過去 5／20／60 個小時。每過一個交易日，均價30 會丟掉最舊的那一天、換進新的一天；被丟掉的那個收盤價叫「扣抵值」。";
+  function offsetBox(stock) {
+    const rows = Signals.offset(stock.bars, stock.ma30, 5);
+    const what = el("p", { className: "muted", textContent: WHAT30 });
+    if (!rows) return el("details", {}, el("summary", { textContent: "均價30 接下來的走向" }), what,
+      el("p", { className: "warn", textContent: "圖上的交易日不足 30 天，或扣抵的那幾天收盤讀不出來，算不出走向。" }));
+    const end = rows[rows.length - 1], dir = end.total > 0 ? "上揚" : end.total < 0 ? "下彎" : "走平";
+    const num = (v) => money(+v.toFixed(2));
+    // 第 1 條規律看的是乖離，所以直接說出均價30 移動後乖離會變成多少
+    const far = (ma) => (stock.close / ma - 1) * 100, after = far(stock.ma30 + end.total);
+    return el("details", {},
+      el("summary", { textContent: `均價30 接下來 ${rows.length} 個交易日${dir}${end.total ? ` 約 ${money(+Math.abs(end.total).toFixed(1))}` : ""}` }),
+      what,
+      el("p", { textContent: `扣抵值高於今天的收盤 ${money(stock.close)}，均價30 就一定下彎；低於它就一定上揚。以下是收盤一直停在 ${money(stock.close)} 不動的情況：` }),
+      grid(["第幾個交易日", "扣抵掉", "扣抵值", "均價30（累計移動）"],
+        rows.map((x, i) => [`${i + 1}`, short(x.d) + (x.guess ? "（反推）" : ""), money(x.drop), `${num(x.ma)}（${x.total > 0 ? "+" : ""}${num(x.total)}）`])),
+      el("p", { textContent: `收盤一直停在 ${money(stock.close)} 的話，離均價30 會從 ${signed(far(stock.ma30))} 變成 ${signed(after)}。第 1、2 條規律看的就是這個數字有沒有低於 -10%。` }),
+      el("p", { className: "muted", textContent: "用處在第 1 條規律：它的目標「漲回均價30」是會移動的。均價30 往下走，需要的漲幅就比現在看到的小；往上走就比較大。起點的均價30 取自截圖上的數字，扣抵值是由圖讀出的舊收盤，屬約略值。" }),
+      el("p", { className: "muted", textContent: "這一段是算術，不是規律，所以沒有機率：它說的是均價30 這條線接下來往哪走，不是股價往哪走。已經驗證過「均線即將下彎／上揚」對股價方向沒有加分——短期在 10:00、11:00 比不看條件還差，長期則只是「收盤低於均價30 達 10%」那一條的鬆綁版。" }));
+  }
+
+  // 止穩觀察：不預判機率，只把四項現況算出來當提醒。
+  function watchBox(stock) {
+    const w = Signals.watch(stock), W = w.WATCH, st = Signals.stage(stock);
+    const line = (on, text) => el("li", { className: on ? "" : "muted", textContent: (on ? "✓ " : "　") + text });
+    // 連續天數有三種狀況要分開講：有天數、今天就不符合、資料不足
+    const say = (s, yes, no, lost) => (s.unknown ? lost : s.n ? yes(s.n) : no);
+    const enough = w.count >= W.至少幾項;
+    return el("details", {},
+      el("summary", { textContent: `止穩觀察：4 項裡符合 ${w.count} 項${st.ok ? "" : `（${st.名稱}，不成立）`}` }),
+      st.dd === null ? el("p", { className: "warn", textContent: st.名稱 })
+        : el("p", { className: st.ok ? "say" : "warn", textContent: `${st.名稱}：收盤 ${money(stock.close)} 離${st.來源}上最高價 ${money(+st.top.toFixed(2))} ${signed(-st.dd)}。${st.ok ? `已經跌破高點 ${W.明顯跌勢}%，止穩訊號成立。` : st.dd >= W.初跌 ? `跌破高點 ${W.初跌}% 但還沒到 ${W.明顯跌勢}%，屬於初跌階段，止穩訊號不成立，不能當搶反彈。` : `跌幅還不到 ${W.初跌}%，不算進入跌勢，止穩訊號不成立。`}` }),
+      st.since ? el("p", { className: "muted", textContent: `第一次跌破高點 ${W.初跌}%（${money(+st.門檻.toFixed(2))}）是 ${short(st.since)}，到今天 ${st.第一次} 個交易日。` })
+        : st.更早 ? el("p", { className: "muted", textContent: `日K圖的第一天（${short(stock.bars[0].d)}）收盤就已經低於高點 ${W.初跌}% 的 ${money(+st.門檻.toFixed(2))}，所以第一次跌破是在這張日K圖之前，日期算不出來。` }) : null,
+      el("ul", {},
+        line(w.hit.扣抵, say(w.drop, (n) => `扣抵值已經連續 ${n} 天一天比一天低`, "扣抵值今天沒有比昨天低", "扣抵值：圖上的交易日不足，數不出來")),
+        line(w.hit.乖離, w.far === null ? "離均價5：缺均價5，算不出來" : `收盤 ${money(stock.close)} 離均價5（${money(+w.ma5.toFixed(2))}）${signed(w.far)}`),
+        line(w.hit.未出量, say(w.vol, (n) => `成交量已經連續 ${n} 天未出量`, "成交量今天出量了（達前一日的 150% 以上）", "成交量：量柱太矮，分不出有沒有出量")),
+        line(w.hit.十字線, say(w.doji, (n) => `股價已經連續 ${n} 天出現十字線`, "股價今天沒有出現十字線", "十字線：圖上的開高低收讀不出來"))),
+      enough && st.ok ? el("p", { className: "say", textContent: "基於以上，短期股價有機會止穩，甚至上漲。" }) : null,
+      enough && !st.ok ? el("p", { className: "warn", textContent: `四項已經符合 ${w.count} 項，但${st.dd === null ? "判不出跌到哪個階段" : st.名稱 === "初跌階段" ? "還在初跌階段" : st.名稱}，所以這個訊號不成立，不能當搶反彈。` }) : null,
+      el("p", { className: "muted", textContent: `這一段只報現況，不給機率。各項的門檻：扣抵值連續 ${W.扣抵} 天以上越來越低、收盤低於均價5 達 ${Math.abs(W.乖離)}% 以上、連續 ${W.未出量} 天以上未出量、十字線 ${W.十字線} 天以上；符合 ${W.至少幾項} 項以上，而且已經跌破高點 ${W.明顯跌勢}% 以上，才顯示那句止穩的話。出量＝當日成交量達前一日的 150% 以上（使用者定義）。十字線＝上下影線都有，而且實體不超過當天全距的 20%。` }),
+      el("p", { className: "muted", textContent: `階段的判法（使用者定義）：收盤跌破週K圖上最高價 ${W.明顯跌勢}% 以上＝明顯跌勢，訊號成立；收盤第一次跌破 ${W.初跌}% 以上＝初跌階段，訊號不成立，不能當搶反彈；跌幅還不到 ${W.初跌}% 就不算進入跌勢。` }),
+      st.來源 === "日K圖" ? el("p", { className: "warn", textContent: `這次的高點取自日K圖（${st.範圍}），不是週K圖——週K截圖的判讀還沒做好。日K圖一屏只看得到 40 幾天，真正的波段高點多半落在圖外，所以這裡的跌幅會被低估，階段會偏向「不成立」。例：2026/12/24 的聯發科用 41 天的日K圖算出 −18.3%（判成初跌），用完整資料從 5,480 算是 −35.9%（應該是明顯跌勢）。` }) : null,
+      el("p", { className: "muted", textContent: `這條階段規則的驗證結果：測不出來。六檔 2026/3/5～12/24 裡跌破高點 ${W.明顯跌勢}% 的日子只有聯發科和啟碁兩檔、十字線只出現 11～14 次，樣本太少；而且 10 個交易日後比該層基準低 9，20 個交易日後高 11，兩個期間方向相反。反過來，跌幅 0～${W.明顯跌勢}% 那一層 10 個交易日後比該層基準高 16，六檔全正——和這條規則的方向相反。所以這一條目前是照使用者的經驗在過濾，不是資料支持的。` }),
+      el("p", { className: "muted", textContent: "驗證結果（六檔 2026/3/5～12/24）：四項裡只有十字線測得出效果，而且是對「20 個交易日內均價5 對均價30 的乖離不再擴大」這件事，六檔都比自己的基準高。「扣抵值越來越低」和「成交量沒放大」單獨或合併都沒有加分，「之後會上漲」也測不出來。所以這一段當提醒看，不要當機率看。" }),
+      el("p", { className: "muted", textContent: "過去各天的開高低收和量柱由圖讀出，是約略值；量柱太矮時分不出有沒有出量，連續天數會停在那裡。" }));
+  }
+
+  // 搶反彈：日K→短期、週K→中期、月K→長期。
+  // 使用者 2026-12-31 定調：這是提醒，不是機率，所以不套「六檔都 65% 以上」那道門檻，
+  // 也不在報告裡討論驗證結果（驗證數字留在 長期走勢app/說明.txt）。
+  // 只有三項全部符合才顯示；不符合就整段不出現，不佔版面。
+  // 三個條件全部來自表格印出來的數字，是準確值。
+  function bounceBox(stock, span) {
+    const last = stock.bars[stock.bars.length - 1];
+    const src = span === "日"
+      ? { date: last.d, close: stock.close, low: last.l, ma5: stock.ma5, ma10: stock.ma10, ma30: stock.ma30 }
+      : span === "週" ? stock.weekly : stock.monthly;
+    const b = Signals.bounce(src, span), W = Signals.WATCH;
+    if (!b || !b.ok) return null;                       // 沒資料或沒全中 → 不出現
+    const 長名 = span === "日" ? "均價10 或均價30" : "均價20 或均價60";
+    const 這 = span === "月" ? "這個月" : "這一週", 那 = span === "月" ? "那個月" : "那一週", 最新 = span === "月" ? "最新那個月" : "最新那一週";
+    // 這一根若已經結束在日K圖的日期之前，表示圖是舊的。這時不報訊號，
+    // 但要講一聲——因為它「用舊資料算是符合的」，沉默會讓人錯過。
+    let 過期 = false;
+    if (span !== "日") {
+      const end = new Date(src.date + "T00:00:00");
+      end.setDate(end.getDate() + (span === "週" ? 7 : 31) - 1);
+      過期 = end < new Date(last.d + "T00:00:00");
+    }
+    const 數字 = `收盤 ${money(b.close)} 跌破均價5（${money(+b.ma5.toFixed(2))}），乖離 ${signed(b.far)}，${b.單位}最低 ${money(b.low)} 碰到 ${b.碰到.join("、")}`;
+    if (過期) return el("div", { className: "rule" },
+      el("p", { className: "warn", textContent: `${b.名}（${span}K）：用手上這張 ${src.date} ${那}的${span}K圖算，三項是符合的（${數字}），但這張圖比日K圖的 ${short(last.d)} 還舊，不能當數。請重新截一張${最新}的${span}K圖再看。${span === "週" ? "（波段高點那一項不受影響，舊圖照樣能用。）" : ""}` }));
+    return el("div", { className: "rule" },
+      el("p", { className: "say", textContent: `${b.名}（${span}K）：三項全部符合——${數字}。股價容易反彈，可${b.名}（做多）。` }),
+      el("p", { className: "muted", textContent: `條件（使用者定義，當提醒用，不附機率）：收盤跌破均價5、乖離均價5 達 ${W.搶反彈乖離}% 以上、${b.單位}最低碰到下方的長期均線（${長名}）。數字取自${span}K圖表格上印的均價和開高低收，是準確值。${span === "日" ? `這一天是 ${src.date}` : `${這}是 ${src.date}，還沒走完時收盤和最低都還會變`}。` }));
+  }
+
   function report(stock, index) {
     const { today, before } = Signals.scan(stock, index), q = stock.bars[stock.bars.length - 1], on = today.filter((t) => t.sign.on), off = today.filter((t) => !t.sign.on);
     const gap = stock.ma30 ? (stock.close / stock.ma30 - 1) * 100 : null, odds = (r) => [el("p", { className: "say", textContent: sentence(r) }), split(r)];
     return el("div", { className: "card stock" }, el("div", { className: "row apart" }, el("h3", { textContent: `${stock.name} ${stock.code}` }), el("span", { className: "tag", textContent: `今天符合 ${on.length} 條` })),
       el("p", { className: "muted", textContent: `收盤 ${money(stock.close)}${gap === null ? "" : `，離均價30（${money(stock.ma30)}）${signed(gap)}`}` }),
       stock.partial ? el("p", { className: "warn", textContent: "這張圖是收盤前截的。規律以收盤價和全天成交量計算，請在 13:35 以後重新截圖。" }) : null,
+      offsetBox(stock),
+      watchBox(stock),
+      // 日K 版 2026-12-31 關掉：20% 的門檻在日K上九個多月、1032 個交易日一次都沒出現過
+      // （最深創意 -17.7%），永遠不會亮燈；降低門檻又測不出規律。要恢復就把下一行解註解。
+      // bounceBox(stock, "日"),
+      bounceBox(stock, "週"),
+      bounceBox(stock, "月"),
       el("h4", { textContent: "今天符合" }),
       on.length ? merge(on).map((g) => { const t = g[0]; return el("div", { className: "hit" }, g.map((x) => odds(x.rule)), el("p", { textContent: basis(t.rule, t.sign, q) + (t.rule.goal === "昨收" && t.at !== null ? "今天盤中已經回補。" : "") }), close(t.sign), g.filter((x) => x.rule.more).map((x) => el("p", { className: "muted", textContent: x.rule.more }))); }) : el("p", { textContent: "今天沒有符合任何一條。" }),
       before.length ? [el("h4", { textContent: "之前符合，還在期限內" }), el("p", { className: "muted", textContent: "機率是從符合當天算起，不是從今天重新算起。過去的價位由圖讀出，是約略值。" }),
