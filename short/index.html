@@ -286,11 +286,17 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
     // 只看最高與最低價之間；圖上標示高低價的文字都在這個範圍外
     const left = 116, right = axis.right, y0 = Math.round(axis.y(high)) - 2, y1 = Math.round(axis.y(low)) + 3;
     const colored = (x, y) => { const p = img.at(x, y); return isRed(p) || isGreen(p); };
+    // 現價圓點的顏色跟著漲跌：漲紅、跌綠，但剛好平盤（0.00%）時是白色的。
+    // 2026-12-31 的聯發科就是 0.00%，圓點找不到，整條走勢線讀不出來，那一檔就整個不見。
+    // 白色只拿來找圓點，不能拿來描線——均價線也是白的，會和走勢線混在一起。
+    // 圓點要求一整塊（半徑 4.5 的圓有 88% 以上著色），均價線只有兩三個像素寬，不會誤中。
+    const isWhite = ([r, g, b]) => r > 200 && g > 200 && b > 200;
+    const dotInk = (x, y) => { const p = img.at(x, y); return isRed(p) || isGreen(p) || isWhite(p); };
     const py = Math.round(axis.y(price));
     let dot = null;
     for (let x = Math.min(right + 2, img.w - 6); x > left + 4 && !dot; x--) for (let dy = -4; dy <= 4 && !dot; dy++) {
       let ink = 0, all = 0;
-      for (let a = -4; a <= 4; a++) for (let b = -4; b <= 4; b++) if (a * a + b * b <= 20) { all++; if (colored(x + a, py + dy + b)) ink++; }
+      for (let a = -4; a <= 4; a++) for (let b = -4; b <= 4; b++) if (a * a + b * b <= 20) { all++; if (dotInk(x + a, py + dy + b)) ink++; }
       if (ink >= all * 0.88) dot = { x: x, y: py + dy };
     }
     if (!dot) return null;
