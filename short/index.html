@@ -1747,6 +1747,90 @@ const RULES = {
 })(typeof window === "undefined" ? globalThis : window);
 </script>
 <script>
+// 期交所盤後的法人與大額交易人部位。短期和長期兩個 app 共用，放在每一份分析結果的最前面。
+//
+// 使用者 2027-01-01 定的格式與順序（外資、投信、大額交易人，三行，只寫結論）：
+//   外資 期貨 102,910 口空單 (偏空)、選擇權 +11,279 口 偏多。
+//   投信 期貨 100,317 口多單 (偏多)、選擇權 −23,042 口 偏空。
+//   大額交易人期貨 15,843 口多單，偏多。週選擇權顯示 盤整。
+//
+// 期貨那一段寫絕對值＋多單／空單，不寫正負號；選擇權那一段寫正負號，不寫多單／空單。
+//
+// 各段的來源：
+//   外資／投信 期貨   ＝ 三大法人－區分各期貨契約，臺股期貨，多空未平倉口數淨額
+//   外資／投信 選擇權 ＝ 三大法人－區分各選擇權契約，臺指選擇權，方向淨額
+//                      （多方＝買權買方＋賣權賣方，空方＝買權賣方＋賣權買方）
+//   大額交易人 期貨   ＝ 大額交易人未沖銷部位，TX 全部契約合計，前十大淨部位
+//   大額交易人 週選   ＝ 大額交易人未沖銷部位，TXO 所有週到期合計，前五大的四格判讀
+//
+// 這筆資料不是 app 自己算的。期交所網站擋自動化程式（Cloudflare，403），抓不到也不該繞，
+// 所以流程是：使用者每天自己下載那四份 CSV 交給 Claude，Claude 用
+// 研究資料/分析程式/期交所盤後.py 算完，只更新網站根目錄那個很小的 largetrader.json，
+// 不必重建整個 app。
+//
+// app 有網路時自動抓最新的，抓到就存進 localStorage；沒網路時用上次存的
+// （service worker 本身也是「有網路拿最新、沒網路用快取」，等於多一層保險）。
+// 兩個 app 同一個網域，localStorage 是共用的，其中一個抓到，另一個也看得到。
+(function (root) {
+  "use strict";
+  const KEY = "large-trader-oi", FILE = "../largetrader.json";
+
+  const saved = () => { try { return JSON.parse(localStorage.getItem(KEY)); } catch { return null; } };
+  const 有 = (o, k) => o && typeof o[k] === "number";
+  const ok = (d) => !!(d && d.日期 && (有(d.外資, "期貨") || 有(d.投信, "期貨") || 有(d.大額, "期貨")));
+
+  // 有網路就抓最新的。內容真的變了才呼叫 changed（讓畫面重畫一次），免得每次開啟都閃一下。
+  function refresh(changed) {
+    fetch(FILE, { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)).then((d) => {
+      if (!ok(d)) return;
+      const 舊 = localStorage.getItem(KEY), 新 = JSON.stringify(d);
+      localStorage.setItem(KEY, 新);
+      if (舊 !== 新) changed();
+    }).catch(() => {});
+  }
+
+  // 日期兩種寫法都吃：期交所的 2026/12/31，app 自己的 2026-12-31
+  const 日 = (s) => { const m = String(s || "").match(/(\d{4})\D(\d{1,2})\D(\d{1,2})/); return m ? new Date(+m[1], +m[2] - 1, +m[3]) : null; };
+  const 差天 = (資料日, 分析日) => { const a = 日(資料日), b = 日(分析日); return a && b ? Math.round((b - a) / 86400000) : null; };
+  const 數 = (n) => Math.abs(n).toLocaleString("en-US");
+  const 多空 = (n) => (n > 0 ? "偏多" : n < 0 ? "偏空" : "中性");
+  // 期貨：絕對值＋多單／空單＋括號裡的判讀
+  const 期貨段 = (n) => `${數(n)} 口${n > 0 ? "多單" : n < 0 ? "空單" : ""} (${多空(n)})`;
+  // 選擇權：正負號＋判讀
+  const 選擇權段 = (n) => `${n < 0 ? "−" : "+"}${數(n)} 口 ${多空(n)}`;
+
+  // 回傳 { 行: [字串…], 日期, 警告 }。行是空陣列代表還沒拿到資料。
+  function note(分析日期) {
+    const d = saved();
+    if (!ok(d)) return { 行: [], 日期: null, 警告: "還沒取得期交所盤後資料。手機連上網路後重新整理這一頁就會自動抓。" };
+    const 行 = [];
+    for (const 誰 of ["外資", "投信"]) {
+      const x = d[誰];
+      if (!有(x, "期貨") && !有(x, "選擇權")) continue;
+      const 段 = [];
+      if (有(x, "期貨")) 段.push(`期貨 ${期貨段(x.期貨)}`);
+      if (有(x, "選擇權")) 段.push(`選擇權 ${選擇權段(x.選擇權)}`);
+      行.push(`${誰} ${段.join("、")}。`);
+    }
+    if (d.大額) {
+      const 段 = [];
+      if (有(d.大額, "期貨")) 段.push(`大額交易人期貨 ${數(d.大額.期貨)} 口${d.大額.期貨 > 0 ? "多單" : d.大額.期貨 < 0 ? "空單" : ""}，${多空(d.大額.期貨)}。`);
+      if (d.大額.週選) 段.push(`週選擇權顯示 ${d.大額.週選}。`);
+      if (段.length) 行.push(段.join(""));
+    }
+    const n = 差天(d.日期, 分析日期);
+    let 警告 = null;
+    // 這些都是盤後才公布的，所以盤中看的時候它本來就是前一個交易日的資料，差一兩天正常。
+    // 要差超過 4 天（足夠涵蓋週末加一天假日）才算真的沒更新。
+    if (n !== null && n < 0) 警告 = `這是 ${d.日期} 的資料，比這份分析（${分析日期}）還新，不適用於這一天。`;
+    else if (n !== null && n > 4) 警告 = `這是 ${d.日期} 的資料，距離這份分析已經 ${n} 天沒更新，不要當成最新的。`;
+    return { 行, 日期: d.日期, 警告 };
+  }
+
+  root.LargeTrader = { refresh, note };
+})(window);
+</script>
+<script>
 (function () {
   "use strict";
   const $ = (id) => document.getElementById(id);
@@ -2095,6 +2179,16 @@ const RULES = {
   const withRun = (run) => load(KEY, []).filter((r) => r.date !== run.date).concat(run.records);
 
   // 沒有指定時顯示最新一次
+  // 大額交易人提醒。使用者 2027-01-01 定的：放在每一份分析結果的最前面，只寫結論。
+  // 資料來自 largetrader.json，由 Claude 每天依期交所 CSV 更新，不是 app 自己算的。
+  function oiCard(date) {
+    const n = LargeTrader.note(date);
+    return el("div", { className: "card" },
+      n.行.length ? n.行.map((t) => el("p", { textContent: t })) : el("p", { textContent: "（還沒取得期交所盤後資料）" }),
+      n.行.length ? el("p", { className: "muted", textContent: `期交所 ${n.日期} 收盤後。外資和投信是臺股期貨、臺指選擇權的未平倉淨額；大額交易人期貨是前十大淨部位，週選擇權是前五大的判讀。` }) : null,
+      n.警告 ? el("p", { className: "warn", textContent: n.警告 }) : null);
+  }
+
   function showResult(id) {
     const runs = load(RUNS, []), newest = runs[runs.length - 1], run = shown = runs.find((r) => r.id === id) || newest;
     $("result").hidden = !run;
@@ -2106,7 +2200,7 @@ const RULES = {
     $("back").hidden = run === newest;
     const a = Analysis.analyze(all, date, klines), list = a.codes.map((c) => a.by[c]);
     const alone = klines.filter((k) => k.date === date && run.ks.includes(k.code));
-    $("report").replaceChildren(...(list.length ? [...(list.length > 1 ? [togetherNote(list.length)] : []), ...list.map((o) => judgeCard(o.record, markets[date], all, klines)), ruleCard(all, a, klines), summary(a, list, markets[date])] : []), ...marketCard(markets[date], list), ...list.map(detail), ...alone.map(kOnly));
+    $("report").replaceChildren(oiCard(date), ...(list.length ? [...(list.length > 1 ? [togetherNote(list.length)] : []), ...list.map((o) => judgeCard(o.record, markets[date], all, klines)), ruleCard(all, a, klines), summary(a, list, markets[date])] : []), ...marketCard(markets[date], list), ...list.map(detail), ...alone.map(kOnly));
     $("habitArea").hidden = !list.length;
     if (list.length) showHabit(run);
   }
@@ -2546,6 +2640,7 @@ const RULES = {
   }
   try { moveOld(); } catch { $("status").textContent = "儲存空間不足，舊的記錄無法封存。"; }
   showResult();
+  LargeTrader.refresh(() => showResult(shown && shown.id));
 })();
 </script>
 <script>if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});</script>
