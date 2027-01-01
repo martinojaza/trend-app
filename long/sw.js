@@ -1,5 +1,5 @@
 // 有網路時一律拿最新版，沒有網路時用上次存下來的
-const NAME = "long-e39ded1014", FILES = ["./", "manifest.webmanifest", "icon-180.png", "icon-512.png"];
+const NAME = "long-cd0c3d1f31", FILES = ["./", "manifest.webmanifest", "icon-180.png", "icon-512.png"];
 self.addEventListener("install", (e) => { e.waitUntil(caches.open(NAME).then((c) => c.addAll(FILES)).then(() => self.skipWaiting())); });
 self.addEventListener("activate", (e) => { e.waitUntil(caches.keys().then((all) => Promise.all(all.filter((k) => k.startsWith("long-") && k !== NAME).map((k) => caches.delete(k)))).then(() => self.clients.claim())); });
 self.addEventListener("fetch", (e) => {
