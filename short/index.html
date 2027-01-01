@@ -327,7 +327,15 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
         }
         return best;
       });
-      states = next.concat(states.filter((s) => s.col - c < 25));
+      // 走勢線被白色均價線蓋住時，那幾欄完全沒有紅綠像素，路徑必須能跨過去。
+      // 原本只容許中斷 25 欄，創意 3443 2026/12/31 有一段連續 27 欄被蓋住（約 10 分鐘），
+      // 剛好卡死，整條線讀不出來。股價貼著均價線游走時這種空白可以相當長，
+      // 所以放寬到 90 欄（約 32 分鐘），比目前看過最長的 27 欄留三倍餘裕。
+      // 放寬的代價只有計算量，不會讓結果變差：cost 本來就對跳過的欄位逐欄加分（skipped * 3），
+      // 也對大跳動重罰（d > 12 加 40），所以 DP 仍然偏好連續、平順的路徑。
+      // 空白段的價格由 perMinute 線性內插；被蓋住表示當時就貼在均價線上，內插誤差很小。
+      // 真的超過 90 欄時仍然回傳 null，寧可顯示「走勢線讀不出來」，也不要畫出一條猜的線。
+      states = next.concat(states.filter((s) => s.col - c < 90));
       if (!states.length) return null;
     }
     let s = states.reduce((a, b) => (a.cost + a.col * 3 <= b.cost + b.col * 3 ? a : b));
@@ -360,7 +368,20 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
     out.raw = { max: label(box.top), prev: label(box.prev), min: label(box.bottom) };
     const code = readRow(glyphs(img, ...area.code), templates, 12);
     out.raw.code = code.map((t) => t.text).join("");
-    out.raw.price = readRow(glyphs(img, ...area.price), templates, 14).map((t) => t.text).join("");
+    // 現價平常是黑底彩色數字，glyphs 就讀得出來。但接近漲停／跌停時，投資先生會把現價
+    // 改畫成「紅色（或綠色）實心方框＋白色數字」。glyphs 的亮度是 max(g, r*0.95)，
+    // 白字和紅底在這個算法下都偏亮，對比不足，整個現價就讀不出來——智易 3596
+    // 2026/12/31 收 226.00（+9.98%）就是這樣，連帶走勢線也因為沒有現價而失敗。
+    // boxGlyphs 用「最暗的色版」當亮度，本來就是為這種底色寫的（刻度上的紅藍綠標籤一直在用），
+    // 所以第一次讀不出數字時改用它再試一次。
+    // 順序不能顛倒：一般的黑底彩色字在 boxGlyphs 下對比只剩 60 上下，剛好卡在 cut() 的
+    // 門檻（hi - lo < 60 就整個放棄），會變得不穩；glyphs 先試、失敗才退而求其次最安全。
+    const priceText = (how) => readRow(how(img, ...area.price), templates, 14).map((t) => t.text).join("");
+    out.raw.price = priceText(glyphs);
+    if (!NUMBER.test(out.raw.price)) {
+      const boxed = priceText(boxGlyphs);
+      if (NUMBER.test(boxed)) { out.raw.price = boxed; out.raw.priceBoxed = true; }
+    }
     out.row = readRow(glyphs(img, ...area.ohlc), templates, 9);
     const numbers = out.row.filter((t) => NUMBER.test(t.text) && t.err < 2.5);
     out.raw.ohlc = numbers.map((t) => t.text);
