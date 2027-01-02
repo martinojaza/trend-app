@@ -358,6 +358,69 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
     return out;
   }
 
+  // 均價線（當天開盤到現在所有成交價的平均）：分時圖上那條灰白色的細線。
+  // reader 本來只知道它「會蓋住走勢線」（見 trace 裡的註解），從來沒有去描它。
+  //
+  // 為什麼不能用上面那個 isWhite（三個色版都 > 200）：均價線其實不是純白，是偏灰的白。
+  // 實測幾張截圖上的像素是 (120,139,135)、(149,168,164)、(132,147,142)、(146,163,157)，
+  // 亮度只有 130~170，isWhite 一個都抓不到。改用「夠亮，而且三個色版很接近（不帶顏色）」。
+  //
+  // 厚度上限 12 像素：用來排掉現價的白色圓點（直徑約 14，會連成很長一段）。
+  // 掃描範圍限制在最高價與最低價之間：均價是當天成交價的平均，一定落在高低之間，
+  // 這樣圖上標示高低點的白色文字就不會被誤認成均價線。
+  //
+  // 精度：繪圖區對應昨收 ±10%，約 692 個像素，一個像素約 0.03%。所以「股價和均價差多少」
+  // 可信，但「均價這一分鐘往上或往下動了多少」不可信——實測每分鐘的變動中位數只有
+  // 0.02~0.08 元，比一個像素還小。所以只拿來算乖離和比較上下，不要拿來算均價的斜率。
+  function avgLine(img, axis, high, low, minutes) {
+    const left = 116, right = axis.right;
+    const y0 = Math.round(axis.y(high)) - 2, y1 = Math.round(axis.y(low)) + 3;
+    const grey = (x, y) => {
+      const p = img.at(x, y), hi = Math.max(p[0], p[1], p[2]), lo = Math.min(p[0], p[1], p[2]);
+      return hi > 100 && hi - lo < 35;
+    };
+    const points = [];
+    let prev = null;
+    for (let x = left; x <= right; x++) {
+      const runs = [];
+      let s = -1;
+      for (let y = y0; y <= y1; y++) {
+        const c = y < y1 && grey(x, y);
+        if (c && s < 0) s = y;
+        if (!c && s >= 0) { if (y - 1 - s <= 12) runs.push([s, y - 1]); s = -1; }
+      }
+      if (!runs.length) continue;
+      // 同一欄有好幾段時（例如和走勢線交叉處），選離前一欄最近的那一段
+      let best = runs[0];
+      if (prev !== null) {
+        let near = Infinity;
+        for (const r of runs) { const c = (r[0] + r[1]) / 2, d = Math.abs(c - prev); if (d < near) { near = d; best = r; } }
+      }
+      const c = (best[0] + best[1]) / 2;
+      points.push([x, c]);
+      prev = c;
+    }
+    // 描到的欄位太少就當作讀不到，寧可不顯示也不要給一條猜的線
+    if (points.length < 60) return null;
+    const out = [], x0 = 115.5, scale = (axis.right - x0) / SESSION;
+    let i = 0;
+    for (let m = 0; m < minutes; m++) {
+      const x = x0 + m * scale;
+      while (i < points.length - 2 && points[i + 1][0] < x) i++;
+      const a = points[i], b = points[Math.min(i + 1, points.length - 1)];
+      const f = b[0] === a[0] ? 0 : Math.max(0, Math.min(1, (x - a[0]) / (b[0] - a[0])));
+      out.push(axis.price(a[1] + (b[1] - a[1]) * f));
+    }
+    // 健檢：均價線是從昨收畫起的，開盤前 6 分鐘是過渡段，不列入核對。之後每一分鐘的均價
+    // 都應該落在當天最高與最低之間（再給約 3 個像素的餘裕）。不合格的分鐘超過 5% 就整條不要，
+    // 代表描到的是別的東西（格線、文字、或走勢線本身），寧可不顯示也不要給一條錯的線。
+    const slack = (axis.max - axis.min) * 0.004;
+    let bad = 0, n = 0;
+    for (let m = 6; m < out.length; m++) { n++; if (out[m] > high + slack || out[m] < low - slack) bad++; }
+    if (n >= 20 && bad > n * 0.05) return null;
+    return out;
+  }
+
   function read(source, templates) {
     templates = templates || root.GLYPHS;
     const img = pixels(source), box = findBoxes(img);
@@ -398,6 +461,8 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
       const inside = (v, m) => (out.open && (m === 0 || (m <= 3 && (v < out.low || v > out.high))) ? out.open : out.low && out.high ? Math.min(out.high, Math.max(out.low, v)) : v);
       const t = out.price && out.high && out.low && trace(img, out.axis, out.price, out.high, out.low);
       if (t) { out.points = t.points; out.curve = perMinute(t.points, out.axis).map(inside); out.curve[out.curve.length - 1] = out.price; } else out.problems.push("走勢線讀不出來");
+      // 均價線讀不到不算錯，只是少一條規律可判（分時圖本來就一定有這條線，但可能被擋住或太短）
+      if (out.curve) out.avg = avgLine(img, out.axis, out.high, out.low, out.curve.length);
       check(out);
     }
     return out;
@@ -422,7 +487,7 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
     }
   }
 
-  root.Reader = { read, pixels, findBoxes, regions, glyphs, boxGlyphs, readRow, trace, perMinute, SESSION };
+  root.Reader = { read, pixels, findBoxes, regions, glyphs, boxGlyphs, readRow, trace, perMinute, avgLine, SESSION };
 })(typeof window === "undefined" ? globalThis : window);
 </script>
 <script>
@@ -998,6 +1063,547 @@ window.GLYPHS = [{"ch":"9","a":0.765,"g":"01356642101367777520378533684158731148
 })(typeof window === "undefined" ? globalThis : window);
 </script>
 <script>
+// 讀取「投資先生」日K線截圖的整張圖：每一天的開高低收、相對成交量、均價30。全部在裝置上執行。
+// 先由 kline.js 讀出表格並核對最後一根K棒，再逐根讀圖；讀完用圖上印的均價5／10／30 核對。
+(function (root) {
+  "use strict";
+  const T = () => root.KLine.tools;
+  // ---- 顏色 ----
+  const spread = (p) => Math.max(...p) - Math.min(...p);
+  const body = ([r, g, b]) => (r - g > 70 && r - b > 45 ? "r" : g - r > 60 && g - b > 18 && b > 35 ? "g" : null);
+  const faint = ([r, g, b]) => (r - g > 30 && r - b > 15 ? "r" : g - r > 28 && g - b > 8 && b > 12 ? "g" : null);
+  function kind(p) {
+    const [r, g, b] = p;
+    if (r > 130 && g < 75 && b < 110 && r - b > 70) return "r";
+    if (g > 105 && r < 75 && g - r > 75 && g - b > 25 && b > 40) return "g";
+    if (Math.max(r, g, b) < 60) return " ";
+    if (r > 150 && g > 150 && b < 130) return "y";
+    if (r > 150 && b > 150 && g < 130) return "m";
+    if (g > 150 && b > 150 && r < 130) return "c";
+    if (Math.min(r, g, b) > 190) return "w";
+    return spread(p) < 30 ? "-" : "?";
+  }
+  const line = (k) => k === "y" || k === "m" || k === "c" || k === "?";
+  const count = (a, v) => { let n = 0; for (const x of a) if (x === v) n++; return n; };
+  const most = (a) => ["r", "g", "w"].reduce((m, k) => (count(a, k) > count(a, m) ? k : m), "r");
+
+  // ---- 每根K棒的中心：由量柱推算間距 ----
+  function centers(img, y0, y1) {
+    const runs = T().findBars(img, y0, y1), widths = runs.map(([l, r]) => r - l + 1).sort((a, b) => a - b), w = widths[Math.floor(widths.length * 0.6)];
+    const good = runs.filter(([l, r]) => Math.abs(r - l + 1 - w) <= 1), x = good.map(([l, r]) => (l + r) / 2);
+    if (x.length < 6) return null;
+    const steps = x.slice(1).map((v, i) => v - x[i]).sort((a, b) => a - b), rough = steps[steps.length >> 2], k = [0];
+    for (let i = 1; i < x.length; i++) k.push(k[i - 1] + Math.round((x[i] - x[i - 1]) / rough));
+    const n = x.length, mk = k.reduce((s, v) => s + v, 0) / n, mx = x.reduce((s, v) => s + v, 0) / n;
+    const pitch = k.reduce((s, v, i) => s + (v - mk) * (x[i] - mx), 0) / k.reduce((s, v) => s + (v - mk) ** 2, 0);
+    if (x.some((v, i) => Math.abs(mx + (k[i] - mk) * pitch - v) > 2)) return null;
+    let last = mx + (k[n - 1] - mk) * pitch;
+    while (last + pitch < 892) last += pitch;
+    const first = Math.min(...runs.map(([l]) => l)) + w / 2, size = Math.round((last - first) / pitch) + 1;
+    return { pitch, half: w / 2, xs: Array.from({ length: size }, (_, i) => last - (size - 1 - i) * pitch) };
+  }
+
+  // ---- 最高、最低價的文字也是紅、綠色：K棒之間的空隙不會有紅綠色，有就是文字 ----
+  function labels(img, xs, pitch, y0, y1) {
+    const gaps = [];
+    for (let i = 0; i <= xs.length; i++) { const x = i < xs.length ? xs[i] - pitch / 2 : xs[i - 1] + pitch / 2; gaps.push(Math.round(x) - 1, Math.round(x), Math.round(x) + 1); }
+    const hits = [];
+    for (let y = y0; y < y1; y++) for (const x of gaps) { const c = x < img.w && body(img.at(x, y)); if (c) hits.push([x, y, c]); }
+    const out = [];
+    for (const [x, y, c] of hits) {
+      const g = out.find((o) => o.c === c && x >= o.x0 - pitch * 2.6 && x <= o.x1 + pitch * 2.6 && y >= o.y0 - 8 && y <= o.y1 + 8);
+      if (g) { g.x0 = Math.min(g.x0, x); g.x1 = Math.max(g.x1, x); g.y0 = Math.min(g.y0, y); g.y1 = Math.max(g.y1, y); g.n++; } else out.push({ c, x0: x, x1: x, y0: y, y1: y, n: 1 });
+    }
+    // 兩條均線交叉處也會混成紅、綠色，但範圍很小；最高價（紅）、最低價（綠）各取最大的一塊
+    const wide = out.filter((o) => o.x1 - o.x0 >= pitch * 1.5 && o.y1 - o.y0 < 30), pick = ["r", "g"].map((c) => wide.filter((o) => o.c === c).sort((a, b) => b.n - a.n)[0]).filter(Boolean);
+    return pick.map((o) => {
+      const y = (o.y0 + o.y1) / 2;
+      return { x0: o.x0 - pitch * 1.1, x1: o.x1 + pitch * 1.1, y0: Math.min(o.y0, y - 11) - 2, y1: Math.max(o.y1, y + 11) + 2 };
+    });
+  }
+
+  // ---- 一根K棒：兩側 6 欄看主體，中央看影線；均線壓在上面時可以跨過去 ----
+  function candle(at, x, top, bottom) {
+    const side = [-5, -4, -3, 3, 4, 5].map((d) => Math.round(x + d)), mid = [Math.round(x - 0.6), Math.round(x + 0.6)], R = [];
+    const col = (p) => body(p) || (Math.min(...p) > 150 && spread(p) < 30 ? "w" : null);
+    for (let y = top; y < bottom; y++) {
+      const ps = side.map((q) => at(q, y)), s = ps.map(col), m = mid.map((q) => col(at(q, y))), c = most(s), cm = most(m), n = count(s, c), over = ps.filter((p, i) => !s[i] && line(kind(p))).length;
+      R.push({ y, s: n >= 5 || (c === "w" && n >= 4) ? c : null, m: count(m, cm) ? cm : null, over: over >= 2 || (over && over + n >= 5) });
+    }
+    let best = null;
+    for (let j = 0; j < R.length; j++) {
+      if (!R[j].s) continue;
+      const c = R[j].s, a = j;
+      let e = j;
+      for (let q = j + 1, g = 0; q < R.length && (R[q].s === c || (g < 14 && R[q].over)); q++) if (R[q].s === c) { e = q; g = 0; } else g++;
+      let n = 0, near = false;
+      for (let z = a; z <= e; z++) if (R[z].s === c) n++;
+      for (let z = Math.max(0, a - 3); z < Math.min(R.length, e + 4); z++) if (R[z].m === c) near = true;
+      if (near && (!best || n > best.n) && !(c === "w" && n > 6)) best = { a, e, c, n };
+      j = e;
+    }
+    if (!best) { // 十字線被均線蓋住一部分：找兩側顏色很淡的一列
+      let score = -1;
+      for (let z = 0; z < R.length; z++) {
+        const ps = side.map((q) => at(q, R[z].y)), f = ps.map(faint), c = count(f, "r") >= count(f, "g") ? "r" : "g";
+        if (count(f, c) < 5 || ![z - 1, z, z + 1].some((t) => R[t] && R[t].m === c)) continue;
+        const v = ps.reduce((s, p) => s + Math.abs(p[0] - p[1]), 0);
+        if (v > score) { score = v; best = { a: z, e: z, c, n: 1 }; }
+      }
+      if (!best) return null;
+    }
+    const reach = (j, way) => {
+      let far = j;
+      for (let g = 0; j + way >= 0 && j + way < R.length && g < 12;) {
+        j += way;
+        if (R[j].m === best.c) { far = j; g = 0; } else g += mid.some((q) => { const k = kind(at(q, R[j].y)); return line(k) || k === "w" || k === "-"; }) ? 1 : 4;
+      }
+      return far;
+    };
+    return { kind: best.c, top: R[best.a].y, bottom: R[best.e].y + 1, high: R[reach(best.a, -1)].y, low: R[reach(best.e, 1)].y + 1, masked: !!((R[best.a - 1] || {}).over || (R[best.e + 1] || {}).over) };
+  }
+
+  // ---- 量柱高度（均量線蓋住時跨過去）----
+  function volume(img, x, base, top) {
+    const side = [-5, -4, -3, 3, 4, 5].map((d) => Math.round(x + d)), c0 = side.map((q) => body(img.at(q, base - 3))), c = count(c0, "g") > count(c0, "r") ? "g" : "r";
+    let end = 0;
+    for (let y = base - 1, g = 0; y > top && g <= 26; y--) {
+      const ps = side.map((q) => img.at(q, y));
+      if (count(ps.map(body), c) >= 4) { end = base - y; g = 0; } else g += ps.filter((p) => line(kind(p)) && Math.max(...p) > 90).length >= 2 ? 1 : 5;
+    }
+    return end;
+  }
+
+  // ---- 日期：由最後一天往回推，再用圖下方印的日期核對 ----
+  // 週K、月K 的K棒不是一天一根：往回推要用日曆（週 7 天、月 1 個月），不是交易日
+  function back(date, k, span) {
+    if (span === "日") return root.HourK.shift(date, -k);
+    const [Y, M, D] = date.split("-").map(Number);
+    const d = span === "月" ? new Date(Y, M - 1 - k, D) : new Date(Y, M - 1, D - 7 * k);
+    const p = (v) => String(v).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  }
+
+  function dates(img, xs, last, y0, y1, span = "日") {
+    const out = xs.map((_, i) => back(last, xs.length - 1 - i, span)), marks = [];
+    // 標籤的高度隨手機略有不同：取讀到最多日期的一列
+    let list = [];
+    for (let y = y0; y <= y1; y += 2) { const t = T().row(img, [0, y, img.w, y + 26], 9).filter((q) => /^\d\d.\d\d$/.test(q.text)); if (t.length > list.length) list = t; }
+    for (const t of list) {
+      const m = /^(\d\d).(\d\d)$/.exec(t.text); // 斜線會被讀成 1 或 7，略過
+      if (!m || +m[1] < 1 || +m[1] > 12 || +m[2] < 1 || +m[2] > 31) continue;
+      const g = t.glyphs, mid = (g[0].x + g[g.length - 1].right) / 2, i = xs.reduce((b, x, k) => (Math.abs(x - mid) < Math.abs(xs[b] - mid) ? k : b), 0);
+      if (Math.abs(xs[i] - mid) < 6) marks.push([i, `${m[1]}-${m[2]}`]);
+    }
+    // 遇到清單裡沒有的休市日，往回推的日期會比圖上印的晚：改從印出來的日期接著往回推
+    const wrong = [];
+    // 週K、月K 的日曆步進是固定的，對不上就只記下來，不像日K那樣重新對齊
+    if (span !== "日") {
+      // 月K圖的標籤是 MM/DD 沒有年份而且會重複（01/02 可能出現三次），不能拿來核對
+      if (span === "週") for (const [i, d] of marks) if (out[i].slice(5) !== d) wrong.push([i, d]);
+      return { out, marks, wrong };
+    }
+    for (const [i, d] of [...marks].sort((a, b) => b[0] - a[0])) {
+      if (out[i].slice(5) === d) continue;
+      let day = out[i], n = 0;
+      while (day.slice(5) !== d && n < 9) { day = root.HourK.shift(day, -1); n++; }
+      if (day.slice(5) !== d) { wrong.push([i, d]); continue; }
+      for (let k = i; k >= 0; k--) out[k] = root.HourK.shift(day, k - i);
+    }
+    return { out, marks, wrong };
+  }
+
+  // ---- 被均線蓋住而讀錯的收盤：某一天讀錯，之後 5／10／30 天的平均都會偏離圖上的均線。
+  // 逐一試著修正每一天，採用能讓整體偏離量減少最多的那一天 ----
+  function repair(bars, unit, fix, until, MA = [5, 10, 30]) {
+    const mid = (a) => [...a].sort((x, y) => x - y)[a.length >> 1];
+    const N = MA.map((n, i) => [n, ["m5", "m10", "m30"][i]]).filter(([n]) => n <= bars.length);
+    // 每條均線、每一天：還差多少（圖上均價 × 天數 − 讀到的總和）；缺一根以上時只留缺的那根
+    const rests = () => {
+      const out = [];
+      for (const [n, key] of N) for (let e = n - 1; e < bars.length; e++) {
+        if (!bars[e][key]) continue;
+        let sum = 0, holes = [];
+        for (let j = e - n + 1; j <= e; j++) if (bars[j].c === null) holes.push(j); else sum += bars[j].c;
+        if (holes.length < 2) out.push({ n, from: e - n + 1, to: e, hole: holes[0], rest: bars[e][key] * n - sum });
+      }
+      return out;
+    };
+    const cost = (r, shift = 0) => Math.min(8, Math.abs(r.rest - shift) / r.n / unit);
+    for (let round = 0; round < 10; round++) {
+      const all = rests();
+      let best = null;
+      for (let k = 0; k <= until; k++) {
+        if (bars[k].guess) continue;
+        const lost = bars[k].c === null, mine = all.filter((r) => r.from <= k && k <= r.to && (lost ? r.hole === k : r.hole === undefined));
+        const short = mine.filter((r) => r.n < MA[2]), use = short.length >= 3 ? short : mine;
+        if (use.length < 3) continue;
+        const five = use.filter((r) => r.n === 5), shift = mid((five.length >= 3 ? five : use).map((r) => r.rest)), size = Math.abs(shift) / unit;
+        if (lost) { best = { k, shift, gain: Infinity }; break; }
+        const gain = short.reduce((s, r) => s + cost(r) - cost(r, shift), 0);
+        if (size > (bars[k].masked ? 4 : 8) && gain > 2 && (!best || gain > best.gain)) best = { k, shift, gain };
+      }
+      if (!best) return;
+      const q = bars[best.k], c = fix((q.c || 0) + best.shift);
+      q.guess = true;
+      q.c = c;
+      if (q.h !== null) { q.h = Math.max(q.h, c); q.l = Math.min(q.l, c); }
+    }
+  }
+
+  // ---- 均價30 的線很平滑：和前後都差很多的是讀錯，去掉；短缺口（4 天以內）用前後兩天連線補上 ----
+  function smooth(bars, unit) {
+    const v = bars.map((q) => q.m30), ok = v.map((x, i) => {
+      if (x === null) return false;
+      const near = [];
+      for (let d = 1; d <= 4; d++) for (const j of [i - d, i + d]) if (v[j]) near.push(Math.abs(v[j] - x) / d / unit);
+      return near.length > 0 && Math.min(...near) < 14;
+    });
+    bars.forEach((q, i) => { if (!ok[i] && i < bars.length - 1) q.m30 = null; });
+    for (let i = 1; i < bars.length; i++) {
+      if (bars[i].m30 !== null || bars[i - 1].m30 === null) continue;
+      let e = i;
+      while (e < bars.length && bars[e].m30 === null) e++;
+      if (e < bars.length && e - i <= 4) for (let j = i, a = bars[i - 1].m30, n = e - i + 1; j < e; j++) bars[j].m30 = a + ((bars[e].m30 - a) * (j - i + 1)) / n;
+    }
+  }
+
+  function read(source, pre, span) {
+    // pre：呼叫方已經用 KLine.read 讀過同一張圖時直接傳進來，不要再讀一次
+    // span：日／週／月。沒給就照 kline.js 預設（日）
+    const o = pre || root.KLine.read(source, span);
+    if (!o.ok) return o;
+    // kline.js 只核對最後幾根；這裡會讀整張圖，所以個別K棒讀不出來先不算失敗
+    const fatal = o.problems.filter((t) => !/K棒讀不出來|均價5對不上|MACD|前一日收盤/.test(t));
+    if (fatal.length) return { ...o, problems: fatal };
+    const { gridLines, fitAxis, textBands, barBase, snap, tick } = T(), img = o.img, fail = (t) => ({ ...o, problems: [t] });
+    // 日K圖印的是均價 5／10／30，週K、月K圖印的是均價 5／20／60
+    const MA = (o.span || "日") === "日" ? [5, 10, 30] : [5, 20, 60];
+    const 根 = (o.span || "日") === "日" ? "天" : o.span === "週" ? "週" : "個月";
+    // 表格下緣：均價那一列白字的上方
+    const table = gridLines(img, Math.round(img.h * 0.15), Math.round(img.h * 0.6), 6, 840, 0.85), above = (y, n) => table.some((a) => y - a >= 66 * n && y - a <= 80 * n), b = table.find((y) => above(y, 1) && above(y, 2));
+    if (!b) return fail("表格的位置找不到");
+    const bands = textBands(img, b + 200);
+    let [vol, osc] = bands, dateY = osc ? [osc[1] + 130, osc[1] + 160] : null;
+    if (!vol) return fail("量圖的位置找不到");
+    if (!osc) {
+      // 月K圖沒有 MACD 那一區：日期標籤直接印在量柱下面，掃出來
+      let row = null;
+      for (let y = vol[1] + 40; y < img.h - 40 && !row; y += 2) {
+        const t = T().row(img, [0, y, img.w, y + 26], 9).filter((q) => /^\d\d.\d\d$/.test(q.text));
+        if (t.length >= 4) row = y;
+      }
+      if (row === null) return fail("日期標籤找不到");
+      osc = [row - 14, row - 14];
+      dateY = [row - 6, row + 10];
+    }
+    const lines = gridLines(img, Math.round(b + 40), vol[0] - 20, 60, 890, 0.6), axis = fitAxis(img, lines);
+    const at0 = centers(img, vol[1] + 20, osc[0] - 10) || centers(img, osc[1] + 20, osc[1] + 150);
+    if (!axis || !at0) return fail("K線圖的刻度讀不出來");
+    const { xs, pitch, half } = at0, unit = axis.unit, fix = o.index ? (p) => Math.round(p) : snap;
+    // 最上面的格線可能被K棒蓋住：依間距往上補
+    const steps = lines.slice(1).map((y, i) => y - lines[i]).sort((a, c) => a - c), gap = steps[steps.length >> 1];
+    let ceiling = Math.min(...lines);
+    while (ceiling - gap > b + 42) ceiling -= gap;
+    const top = Math.round(ceiling) - 3, bottom = Math.round(Math.max(...lines)) - 2, boxes = labels(img, xs, pitch, top, bottom);
+    const at = (x, y) => (boxes.some((q) => x >= q.x0 && x <= q.x1 && y >= q.y0 && y <= q.y1) ? [0, 0, 0] : img.at(x, y));
+    const lastX = xs[xs.length - 1], base = barBase(img, [Math.round(lastX - half), Math.round(lastX + half)], osc[0] - 10, vol[1] + 10);
+    const P = (y) => axis.price(y - 0.5 + 0.5);
+    const bars = xs.map((x) => {
+      const c = candle(at, x, top, bottom), v = o.index ? null : volume(img, x, base, vol[1] + 2);
+      const average = (color) => {
+        const ys = [];
+        for (let y = top; y < bottom; y++) if ([-1, 0, 1].filter((d) => kind(img.at(Math.round(x + d), y)) === color).length >= 2) ys.push(y);
+        return ys.length && ys[ys.length - 1] - ys[0] < 12 ? axis.price(ys.reduce((s, y) => s + y, 0) / ys.length + 0.5) : null;
+      };
+      const m5 = average("y"), m10 = average("m"), m30 = average("c");
+      if (!c) return { o: null, h: null, l: null, c: null, v, m5, m10, m30 };
+      let hi = P(c.top), lo = P(c.bottom);
+      if (c.kind === "w") hi = lo = (hi + lo) / 2;
+      const q = { o: fix(c.kind === "r" ? lo : hi), c: fix(c.kind === "r" ? hi : lo), h: fix(P(c.high)), l: fix(P(c.low)), v, m5, m10, m30, masked: c.masked };
+      q.h = Math.max(q.h, q.o, q.c); q.l = Math.min(q.l, q.o, q.c);
+      return q;
+    });
+    const n = bars.length, end = bars[n - 1];
+    // 月K圖左邊價位低、量柱矮的那幾根常常偵測不到，門檻放寬到 30（壓力線回看 30 根就夠）
+    const 最少 = (o.span || "日") === "月" ? 30 : 35;
+    if (n < 最少) return fail(`圖上只有 ${n} ${根}，請不要放大K線圖，讓畫面顯示約 40 ${根}`);
+    Object.assign(end, { o: o.open, h: o.high, l: o.low, c: o.close, m5: o.ma5, m10: o.ma10 || end.m10, m30: o.ma30 || end.m30, masked: false });
+    if (o.previous) bars[n - 2].c = o.previous, bars[n - 2].h !== null && (bars[n - 2].h = Math.max(bars[n - 2].h, o.previous), bars[n - 2].l = Math.min(bars[n - 2].l, o.previous));
+    repair(bars, unit, fix, o.previous ? n - 3 : n - 2, MA);
+    // 剛好缺一根的收盤：用均價反推
+    const mean = (k) => { const w = bars.slice(-k); return w.some((q) => q.c === null) ? null : w.reduce((s, q) => s + q.c, 0) / k; };
+    const printed = MA.map((k, i) => [k, [o.ma5, o.ma10, o.ma30][i]]).filter(([k]) => k <= n);
+    for (const [k, m] of printed) {
+      const w = bars.slice(-k), hole = w.filter((q) => q.c === null);
+      if (m && hole.length === 1) { hole[0].c = fix(m * k - w.reduce((s, q) => s + (q.c || 0), 0)); hole[0].guess = true; }
+    }
+    // 核對：圖上印的均價和讀到的收盤平均
+    const off = printed.filter(([, m]) => m).map(([k, m]) => { const v = mean(k); return v === null ? null : (v - m) / unit; });
+    const { out, marks, wrong } = dates(img, xs, o.date, dateY[0], dateY[1], o.span || "日");
+    bars.forEach((q, i) => { q.d = out[i]; });
+    // 今天的開高低收和昨收是表格上的準確數字；量是均量的幾倍也用印出來的數字（均量20 扣掉今天，其餘 19 天的平均）
+    end.exact = !!o.previous;
+    if (o.volume && o.vol20 && o.vol20 * 20 > o.volume) end.times = o.volume / ((o.vol20 * 20 - o.volume) / 19);
+    smooth(bars, unit);
+    const r = { ok: true, img, crop: o.crop, code: o.code, span: o.span || "日", index: !!o.index, date: o.date, open: o.open, high: o.high, low: o.low, close: o.close, ma5: o.ma5, ma10: o.ma10, ma30: o.ma30, volume: o.volume, vol20: o.vol20, unit, boxes, step: tick(o.close), bars, off, marks: marks.length, problems: [], notes: [] };
+    if (off.some((v) => v !== null && Math.abs(v) > 2.5)) r.problems.push("K棒和圖上的均價對不上");
+    if (wrong.length) r.problems.push(`日期推算和圖上的 ${wrong[0][1].replace("-", "/")} 不一致`);
+    const lost = bars.filter((q) => q.c === null), guess = bars.filter((q) => q.guess);
+    // 最近 10 天有缺，就無法用均價核對，也會影響還在期限內的判斷：整張不採用
+    if (bars.slice(-10).some((q) => q.c === null)) r.problems.push(`最近幾${根}的K棒讀不出來`);
+    else if (lost.length > 3) r.problems.push(`有 ${lost.length} ${根}的K棒讀不出來`);
+    else if (lost.length) r.notes.push(`${lost.map((q) => +q.d.slice(5, 7) + "/" + +q.d.slice(8)).join("、")} 的K棒被線蓋住，讀不出來，判讀時略過`);
+    if (guess.length) r.notes.push(`${guess.map((q) => +q.d.slice(5, 7) + "/" + +q.d.slice(8)).join("、")} 的收盤由均價反推`);
+    return r;
+  }
+
+  root.Daily = { read };
+})(typeof window === "undefined" ? globalThis : window);
+</script>
+<script>
+// 防守點（停損點）。短期走勢 app 和長期走勢 app 共用這一份。
+// 規則是使用者 2027-01-02 定的，完整說明和驗證結果在 研究資料/防守點.txt。
+(function (root) {
+  "use strict";
+  const has = (...v) => v.every((x) => x !== null && x !== undefined);
+
+  // 防守點（停損點）。使用者 2027-01-02 定的規則，完整說明在 研究資料/防守點.txt。
+  //
+  // 四個型態各自找候選，再取當中最低的價位當防守點，往回看 30 個交易日：
+  //   ① 長下引線紅K        下引線 ÷(高−低) > 50%                  → 該根的低
+  //   ② 開低走高紅K        開 < 昨收 且 收 > 開                    → 該根的低
+  //   ③ 爆量＋長下引線      在 ① 的候選裡取量最大那根（都沒爆量也取最大量）→ 該根的低
+  //   ④ 創新高＋長上引線黑K 上引線 ÷(高−低) > 50%、高是 30 日新高、
+  //                        且前一天是紅K且爆量                      → 前一天那根紅K的低
+  //
+  // 使用者明確交代：這四個型態是「找防守點的充分條件，不是必要條件」，
+  // 互相重複或衝突都沒關係，因為最後只取最低價。所以 ③ 在「取最低」之下永遠贏不了 ①、
+  // ④ 幾乎不會觸發，這兩件事都是已知且不用改的。
+  //
+  // 不做機率預判，只把現況算出來當提醒——這條規律在 2026-09-21~12-24 五檔的驗證裡
+  // 沒有通過「所有個股都 >=65%」的門檻（見 研究資料/防守點.txt 第八節）。
+  // 引線 0.4：使用者 2027-01-02 裁定「以後上引線和下引線的定義都是 40%」（原本防守點用 50%）。
+  // 起因是量教材的雙針探底那張圖，兩根針的下引線比只有 40% 和 82%，50% 會把教材自己的
+  // 第一根針刷掉。改成 40% 之後防守點的數字也跟著變，重算過的結果在 研究資料/防守點.txt。
+  const GUARD = { 天數: 30, 引線: 0.4, 爆量: 1.5, 量柱最低像素: 8 };
+
+  // 一根K棒的形狀。v 可能是像素高度（日K圖讀出來的），比值仍然有效。
+  function shape(q) {
+    if (!has(q.o, q.h, q.l, q.c) || q.h <= q.l) return null;
+    const span = q.h - q.l, red = q.c > q.o, black = q.c < q.o;
+    return {
+      red, black, span,
+      下引線比: ((red ? q.o - q.l : q.c - q.l)) / span,
+      上引線比: ((red ? q.h - q.c : q.h - q.o)) / span,
+    };
+  }
+
+  // 第 i 根是不是爆量：量 >= 前 5 天平均的 1.5 倍。資料不足或量柱太矮時回 null
+  function boom(bars, i, unit) {
+    const five = bars.slice(i - 5, i);
+    if (five.length !== 5 || !five.every((q) => has(q.v)) || !has(bars[i].v)) return null;
+    const avg = five.reduce((s, q) => s + q.v, 0) / 5;
+    if (!avg || (unit > 0 && avg < GUARD.量柱最低像素)) return null;
+    return bars[i].v >= avg * GUARD.爆量;
+  }
+
+  // 第 at 天開盤前，有效的防守點。回傳 {price, why, from} 或 null
+  function guardAt(bars, at, unit) {
+    const lo = Math.max(0, at - GUARD.天數), cands = [];
+    const add = (i, why, j) => cands.push({ price: bars[j === undefined ? i : j].l, why, from: bars[j === undefined ? i : j].d });
+    const long = [];                                   // ① 的候選，③ 要用
+    for (let i = lo; i < at; i++) {
+      const s = shape(bars[i]);
+      if (!s) continue;
+      if (s.red && s.下引線比 > GUARD.引線) { long.push(i); add(i, "長下引線紅K"); }
+      // ② 開低走高：開盤低於昨收，收盤又高於開盤
+      const p = bars[i - 1];
+      if (s.red && p && has(p.c) && bars[i].o < p.c) add(i, "開低走高紅K");
+      // ④ 創新高＋長上引線黑K → 前一天那根大量紅棒的低
+      if (s.black && s.上引線比 > GUARD.引線 && i > 0) {
+        const back = bars.slice(Math.max(0, i - GUARD.天數), i).map((q) => q.h).filter((v) => has(v));
+        const q = bars[i - 1], qs = shape(q);
+        if (back.length && bars[i].h >= Math.max(...back) && qs && qs.red && boom(bars, i - 1, unit) === true && has(q.l)) add(i, "創高長上引線黑K", i - 1);
+      }
+    }
+    // ③ 在 ① 的候選裡取量最大的那一根
+    const withV = long.filter((i) => has(bars[i].v));
+    if (withV.length) {
+      const top = withV.reduce((a, b) => (bars[b].v > bars[a].v ? b : a));
+      add(top, "爆量長下引線");
+    }
+    const ok = cands.filter((c) => has(c.price));
+    if (!ok.length) return null;
+    // 回傳最低的那一個（正式的防守點），另外把所有候選掛在 all 上：
+    // 短線參考要從候選裡挑「日期最近」和「價位最接近現價」，不是重算一次。
+    return { ...ok.reduce((a, b) => (b.price < a.price ? b : a)), all: ok };
+  }
+
+  // 今天的防守點現況。回傳 null 代表資料不足（例如K棒太少、開高低收讀不出來）
+  function defense(stock) {
+    const bars = stock.bars, at = bars.length - 1, q = bars[at], p = bars[at - 1];
+    if (!q || !has(q.o, q.c)) return null;
+    const g = guardAt(bars, at, stock.unit);
+    if (!g) return { guard: null, 天數: Math.min(bars.length - 1, GUARD.天數) };
+    const out = { guard: g.price, why: g.why, from: g.from, 天數: Math.min(bars.length - 1, GUARD.天數), 開: q.o, 收: q.c, 昨收: p && has(p.c) ? p.c : null };
+    // 昨天就已經在防守點之下 → 不是「今天跌破」，只是還在下面
+    out.之前就破 = has(out.昨收) && out.昨收 < g.price;
+    out.開盤跌破 = q.o < g.price;
+    out.收盤跌破 = q.c < g.price;
+    // 昨收已經在防守點之下時，今天不算「今天跌破」。但今天收回到防守點之上和仍在下面
+    // 是兩件事，要分開講——只說「之前就已經跌破」會讓人以為現在還在下面。
+    out.狀態 = out.之前就破
+      ? (out.收盤跌破 ? "之前就已經跌破，今天仍在下面" : "之前跌破，今天收回防守點之上")
+      : out.開盤跌破 ? "開盤跳空跌破" : out.收盤跌破 ? "收盤跌破" : "守住";
+    out.距離 = (q.c / g.price - 1) * 100;             // 收盤離防守點幾 %
+
+    // 短線參考（使用者 2027-01-02 加）。「取最低」的防守點常常離現價很遠——五檔 295 個
+    // 股票-日裡，距離中位 +11.3%、75% 分位 +22.0%、最大 +75.7%，5% 以內的只佔 30%。
+    // 當波段停損還合理，當沖或隔日沖就太鬆。所以從同一批候選裡另外挑兩個當短線的參考：
+    // 日期最近的那一根，和價位最接近現價的那一根。兩個是同一根就合併成一條。
+    // 這兩個沒有另外驗過，和正式防守點一樣只當提醒、不附機率。
+    const px = q.c, key = (c) => `${c.from}|${c.price}`;
+    const byDate = g.all.reduce((a, b) => (b.from > a.from ? b : a));
+    const byPrice = g.all.reduce((a, b) => (Math.abs(b.price - px) < Math.abs(a.price - px) ? b : a));
+    const picks = [];
+    for (const [label, c] of [["日期最近", byDate], ["價位最接近現價", byPrice]]) {
+      const hit = picks.find((p) => key(p) === key(c));
+      if (hit) hit.labels.push(label); else picks.push({ ...c, labels: [label] });
+    }
+    picks.forEach((p) => {
+      p.同主防守點 = key(p) === key(g);
+      p.破 = px < p.price;
+      p.距離 = (px / p.price - 1) * 100;
+    });
+    out.短線 = picks;
+    out.候選數 = g.all.length;
+    return out;
+  }
+
+  // ── 雙針探底 ───────────────────────────────────────────────────────────
+  // 使用者 2027-01-02 提的第四篇教材（研究資料/原始截圖 181、182）。
+  //   「今天股價下跌但是留有非常長的下引線，代表低檔出現支撐。前幾天也出現類似的情形，
+  //     按照技術分析的型態稱為雙針探底⋯重點在於股價不能再跌破今天的下引線。」
+  //
+  // 使用者補充的定義：
+  //   支撐＝股價不再連續每天下跌（每天收盤價越來越低）。
+  //   雙針探底是關於下引線，所以和防守點一起看：接下來幾天若持續跌破防守點，
+  //   也就是持續跌破支撐，下殺風險大增。
+  //
+  // 門檻怎麼來的：教材那張圖（182.webp，對數價格軸）我逐根量過，
+  //   第一根針（紅K）下引線比約 40%，第二根（今天、黑K）約 82%。
+  //   所以 40% 是照著教材的弱邊訂的——防守點 ① 用的 50% 會把教材自己的第一根針刷掉。
+  //   兩根的最低價在圖上都落在 66.0～66.5，所以「兩隻腳要在同一個位置」這一條要收得很緊。
+  // 這些數字還沒經過驗證，改這裡就好。
+  // 低檔容許：今天的最低價不必剛好是 20 日最低，差 1% 以內就算「在低檔」。
+  //   教材那張圖上打底區有好幾根低點都在 65.8～66.5，硬要「今天最低」會把教材自己的
+  //   例子刷掉——「在低檔位置打兩隻腳」指的是落在同一個底部區域，不是創新低。
+  const NEEDLE = { 下引線: 0.4, 最短下引線: 1.0, 間隔: 10, 低點接近: 2.0, 低檔: 20, 低檔容許: 1.0 };
+
+  // 一根K棒是不是「針」：下引線夠長（佔全距的比例），而且絕對長度也夠（佔股價的 %）。
+  // 第二個條件是為了擋掉振幅極小的十字線——那種K棒下引線比例可以很高，但根本沒探到底。
+  // 不分紅黑：教材圖上第一根針是紅K、第二根是黑K，文字講的也是下引線，不是顏色。
+  function needle(q) {
+    const s = shape(q);
+    if (!s || !has(q.c) || q.c <= 0) return null;
+    const 下引線 = (q.c > q.o ? q.o : q.c) - q.l;
+    return { ...s, 下引線, 佔全距: s.下引線比, 佔股價: (下引線 / q.c) * 100,
+      是針: s.下引線比 >= NEEDLE.下引線 && (下引線 / q.c) * 100 >= NEEDLE.最短下引線 };
+  }
+
+  // 第 at 根是不是雙針探底的第二根（也就是教材說的「今天」）。
+  // 回傳 null＝不是；否則回傳兩根的位置、最低價、差幾 %。
+  function pairAt(bars, at, N = NEEDLE) {
+    const q = bars[at], b = needle(q);
+    if (!b || !b.是針) return null;
+    // 低檔：今天的最低價要落在前 N.低檔 個交易日的底部區域（容許高出 N.低檔容許 %）
+    const back = bars.slice(Math.max(0, at - N.低檔), at).map((x) => x.l).filter((v) => has(v));
+    if (!back.length) return null;
+    const 底 = Math.min(...back);
+    if (q.l > 底 * (1 + (N.低檔容許 || 0) / 100)) return null;
+    // 往前找另一根針，兩隻腳的最低價要夠接近
+    for (let j = at - 1; j >= Math.max(0, at - N.間隔); j--) {
+      const a = needle(bars[j]);
+      if (!a || !a.是針) continue;
+      const 差 = Math.abs(bars[j].l - q.l) / q.l * 100;
+      if (差 > N.低點接近) continue;
+      // 頸線（使用者 2027-01-02 定義）：「有兩隻腳的時候，兩隻腳之間的收盤最高價就是頸線」。
+      // 範圍含兩根針本身：教材那張圖兩根針相隔 8 天，含不含都算出同一個價位（71.7～71.8，
+      // 教材寫 71.8）；但我們找到的 5 次裡有 2 次兩根是相鄰的，中間一根都沒有，
+      // 不含就算不出頸線。所以取含兩端，並在畫面上講明白。
+      const 區間 = bars.slice(j, at + 1).map((x) => x.c).filter((v) => has(v));
+      const 頸線 = 區間.length ? Math.max(...區間) : null;
+      return { 第一根: j, 第二根: at, 相隔: at - j, 差, 腳: Math.min(bars[j].l, q.l),
+        第一根日: bars[j].d, 第二根日: q.d,
+        第一根下引線比: a.佔全距 * 100, 第二根下引線比: b.佔全距 * 100,
+        第一根低: bars[j].l, 第二根低: q.l, 今天下跌: has(q.o) && q.c < q.o,
+        // 突破＝收盤價站上頸線（教材講明是收盤價，不是盤中碰到）。
+        // 教材：股價一定要再突破頸線，才算是底部成形；突破之後才會有向上的力道。
+        頸線, 頸線日: 頸線 === null ? null : bars.slice(j, at + 1).find((x) => x.c === 頸線).d,
+        已突破: 頸線 !== null && has(q.c) && q.c > 頸線 };
+    }
+    return null;
+  }
+
+  // 今天的狀況，給 app 用。沒形成就回 null。
+  function doubleNeedle(stock, N = NEEDLE) {
+    const bars = stock.bars;
+    if (!bars || bars.length < 3) return null;
+    const p = pairAt(bars, bars.length - 1, N);
+    return p ? { ...p, N } : null;
+  }
+
+  // ── 壓力線 ─────────────────────────────────────────────────────────────
+  // 使用者 2027-01-02 提的第四篇教材後半（研究資料/原始截圖 185.png、186.webp）。
+  //   「價漲量增、價跌量縮是多頭的正常型態。類似這種『價跌量增』的K棒，
+  //     代表K棒含有比較多的套牢賣壓，所以K棒的高點就是未來的壓力點！
+  //     如果未來股價突破了這根K棒的高點，股價會有再繼續向上的力道。」
+  //   圖上用橘色水平線標「帶大量黑K壓力」，畫在那根爆大量黑K的高點。
+  //
+  // 使用者交代：這條獨立，不需要同時出現雙針探底或頸線；名稱就叫「壓力線」。
+  //
+  // 挑哪一根：沿用使用者 2027-01-02 給防守點的爆量定義——
+  //   量達前 5 天平均的 1.5 倍算爆量；符合的有好幾根就取量最大那根；
+  //   一根都不符合時，也是取量最大那根（回傳 爆量:false，畫面上要講明）。
+  // 往回看 30 個交易日，和防守點同一個有效期。
+  const PRESS = { 天數: 30, 爆量: 1.5 };
+
+  function press(stock) {
+    const bars = stock.bars, at = bars ? bars.length - 1 : -1;
+    if (at < 1) return null;
+    const q = bars[at];
+    if (!has(q.c)) return null;
+    const lo = Math.max(0, at - PRESS.天數);
+    const cands = [];
+    for (let i = lo; i < at; i++) {
+      const x = bars[i];
+      if (!has(x.o, x.c, x.h, x.v) || x.c >= x.o) continue;   // 只要黑K（收盤低於開盤）
+      cands.push({ i, 量: x.v, 高: x.h, d: x.d, 爆量: boom(bars, i, stock.unit) === true });
+    }
+    if (!cands.length) return null;
+    // 量柱讀不出來就判不出爆量，寧可不給壓力線。月K圖把好幾年壓在同一張圖上，
+    // 早年的量柱常常整排讀成 0（佳能 2374 的月K：33 根有 13 根是 0），
+    // 這時候「取量最大那根」會選錯，所以整段不採用。
+    const 窗 = bars.slice(lo, at).filter((x) => has(x.v));
+    const 空 = 窗.filter((x) => x.v < GUARD.量柱最低像素).length;
+    if (!窗.length || 空 / 窗.length >= 0.25) return null;
+    if (!(Math.max(...cands.map((c) => c.量)) >= GUARD.量柱最低像素)) return null;
+    const 爆 = cands.filter((c) => c.爆量);
+    const pick = (爆.length ? 爆 : cands).reduce((a, b) => (b.量 > a.量 ? b : a));
+    // 量是前 5 天平均的幾倍，拿來寫在畫面上
+    const five = bars.slice(pick.i - 5, pick.i);
+    const avg = five.length === 5 && five.every((x) => has(x.v)) ? five.reduce((s, x) => s + x.v, 0) / 5 : null;
+    return { price: pick.高, from: pick.d, 爆量: pick.爆量,
+      倍數: avg ? pick.量 / avg : null,
+      天數: Math.min(at, PRESS.天數),
+      已突破: q.c > pick.高, 距離: (q.c / pick.高 - 1) * 100 };
+  }
+
+  root.Guard = { defense, guardAt, shape, boom, GUARD, needle, pairAt, doubleNeedle, NEEDLE, press, PRESS };
+})(typeof window === "undefined" ? globalThis : window);
+</script>
+<script>
 // 大盤（加權指數）對照：讀「投資先生」加權指數的分時截圖，和個股逐小時比較。只解讀當天，不是進場訊號。
 (function (root) {
   "use strict";
@@ -1231,6 +1837,21 @@ const RULES = {
         ["只看預測均價60 會轉向（由升轉降或由降轉升）的時候", { 2454: [26, 45], 3443: [23, 25], 6526: [12, 21], 2379: [25, 34], 6285: [15, 32] }]] },
       { text: "均價5 變動最快的時候（前三分之一），均價60 在以下時間內的變動也比平常快的機率為", rows: [
         ["之後 2 個交易日（10 根）", { 2454: [47, 101], 3443: [55, 101], 6526: [57, 101], 2379: [59, 101], 6285: [65, 101] }]] }] },
+    // 這一組和上面那組不一樣：上面是 60分K（一根 60 分鐘）的均價60、均價5、均價20，
+    // 這一組是「分時圖上那條灰白色的線」——當天開盤到現在所有成交價的平均，一分鐘一個點。
+    // 樣本遠少於其他組（只有 3 個交易日），而且三天都是上漲日，所以 note 要講清楚。
+    { title: "盤中均價線",
+      stocks: [["2454", "聯發科"], ["3443", "創意"], ["6526", "達發"], ["2379", "瑞昱"], ["6285", "啟碁"], ["5388", "中磊"], ["3596", "智易"], ["3704", "合勤控"], ["3661", "世芯-KY"]],
+      note: "均價線是當天開盤到現在所有成交價的平均，就是分時圖上那條灰白色的線，和上面那組的均價60 不是同一條。「站上」指走勢線由下往上穿過均價線。統計只有 2026/12/24、12/29、12/31 三個交易日、9 檔、21 個股票-日，而且這三天全部是上漲日（當天平均 +0.51%、+2.30%、+5.07%），所以做多的機率本來就偏高。未扣約 0.4% 的交易成本。", rules: [
+      { text: "股價站上盤中均價線後一直沒有跌破，在守滿以下時間的那一刻做多、抱到收盤，獲利的機率為", rows: [
+        ["守住 5 分鐘", { 2454: [1, 2], 3443: [4, 7], 6526: [6, 12], 2379: [5, 10], 6285: [6, 7], 5388: [4, 4], 3596: [3, 3], 3704: [1, 1], 3661: [0, 2] }],
+        ["守住 10 分鐘", { 2454: [1, 1], 3443: [3, 5], 6526: [2, 7], 2379: [2, 6], 6285: [1, 3], 5388: [3, 3], 3596: [3, 3], 3704: [1, 1], 3661: [0, 1] }],
+        ["守住 20 分鐘", { 2454: [1, 1], 3443: [3, 4], 6526: [1, 2], 2379: [3, 3], 5388: [3, 3], 3596: [2, 2], 3704: [1, 1] }],
+        ["守住 30 分鐘", { 2454: [1, 1], 3443: [2, 3], 6526: [1, 1], 2379: [3, 3], 5388: [2, 2], 3596: [1, 2], 3704: [1, 1] }]],
+        note: "守住 5 分鐘、10 分鐘和基準沒兩樣，要 20 分鐘以上才看得出差別。按交易日拆開，守住 20 分鐘的機率是 12/24 100%、12/29 100%、12/31 50%——12/31 那天不成立，使用者 2027/1/2 決定這一條用三天平均判斷，不要求每一天都過。進場價是守滿的那一刻，不是站上的那一刻。" },
+      { text: "不看任何條件，在盤中任意一分鐘做多、抱到收盤獲利的機率為", rows: [
+        ["同樣這 21 個股票-日（這一列是上一條的對照基準）", { 2454: [203, 470], 3443: [271, 705], 6526: [285, 705], 2379: [494, 705], 6285: [503, 705], 5388: [687, 705], 3596: [168, 470], 3704: [137, 235], 3661: [70, 235] }]],
+        note: "每一分鐘算一個樣本，所以筆數特別多。上一條要比這個數字明顯高，條件才算有用。" }] },
     { title: "跳空", note: "開盤價和昨收不同就算跳空：高於昨收是向上，低於昨收是向下。回補：之後股價碰到昨收。天數從跳空當天算起。", rules: [
       { text: "個股開盤價和昨天收盤價不同（跳空開高或開低），在以下時間內，股價回到昨天收盤價（回補）的機率為", rows: [
         ["當天 10:00 前", { 2454: [22, 59], 3443: [21, 61], 6526: [30, 60], 2379: [38, 58], 6285: [23, 59] }],
@@ -1616,9 +2237,13 @@ const RULES = {
     if (!row) throw new Error(`找不到規律：${group}／${text}／${label}`);
     return row[1];
   }
-  const DAY = "順大盤當沖", VOL = "交易量", GAP = "跳空", CLOSE = "收盤位置", TREND = "續跌與續漲", MA = "60分K 均價線";
+  const DAY = "順大盤當沖", VOL = "交易量", GAP = "跳空", CLOSE = "收盤位置", TREND = "續跌與續漲", MA = "60分K 均價線", INTRA = "盤中均價線";
+  // 盤中均價線：開盤前 6 分鐘不算（那條線是從昨收畫起的，前幾分鐘是過渡段），
+  // 守住的門檻就是 rules.js 那四列
+  // AVGLAST：統計只算 13:00（第 240 分鐘）以前進場的日子，因為之後進場到收盤不滿 30 分鐘
+  const AVGWARM = 6, AVGLAST = 240, HOLDS = [5, 10, 20, 30];
 
-  function run({ record, market, snap, flows, closes, index = {} }) {
+  function run({ record, market, snap, kline, flows, closes, index = {} }) {
     const { code, date, prev, open, curve } = record, last = curve.length - 1, back = (n) => root.HourK.shift(date, -n);
     const out = { record, last, done: last >= 270, rows: [], close: [], gap: null, ma: null, peak: null, missing: [] };
     const reached = STOPS.map((m) => last >= m), px = STOPS.map((m) => (last >= m ? curve[m] : null));
@@ -1667,7 +2292,7 @@ const RULES = {
 
     // 前一日的 60分K：核對昨收，也是交易量、均價線規律的依據
     const eve = snap && snap.bars.filter((b) => b[0] === back(1));
-    if (snap && !eve.length) out.missing.push(`包含前一個交易日（${short(back(1))}）的 60分K線圖：核對昨收、交易量和均價線的規律`);
+    if (snap && !eve.length) out.missing.push(`包含前一個交易日（${short(back(1))}）的 60分K線圖：核對昨收、交易量和均價60 的規律（不是分時圖上那條盤中均價線）`);
     const eveClose = eve && (eve.find((b) => b[1] === 4) || [])[3];
     out.mismatch = eveClose && Math.abs(eveClose / prev - 1) > 0.01 ? { day: short(back(1)), close: eveClose } : null;
 
@@ -1737,8 +2362,56 @@ const RULES = {
       out.gap = g;
     }
 
+    // 盤中均價線：分時圖上那條灰白色的線，當天開盤到現在的平均成交價。
+    // 規律只有做多這一邊：站上之後守住 20 分鐘才算數，守 5～10 分鐘和不看條件沒兩樣。
+    // 「乖離逆勢」（低於均價做多、高於均價做空）那一條還沒進來，因為要先分多頭／空頭格局，
+    // 而格局怎麼判斷使用者還沒定義，app 分不出來，所以只把乖離的數字列出來當資訊。
+    // 這一段放在 snap 的早退之前：均價線來自分時圖本身，不需要 60分K 截圖。
+    if (!record.avg || record.avg.length !== curve.length) out.missing.push("分時圖上的均價線讀不出來（請改用原始截圖，不要裁切或縮圖）：盤中均價線的規律");
+    else if (last >= AVGWARM + 2) {
+      const av = record.avg, a = { price: curve[last], avg: av[last], away: (curve[last] / av[last] - 1) * 100, above: curve[last] > av[last], rows: [] };
+      if (a.above) {
+        // 從現在往回走，退到這一段「在均價線之上」的第一分鐘
+        let t = last;
+        while (t > AVGWARM && curve[t - 1] >= av[t - 1]) t--;
+        // 退到開盤那幾分鐘都還在均價線之上，表示今天是一開盤就在上面、從來沒有「由下往上站上」的動作。
+        // 統計只算真的穿過去的那些次，所以這種日子不給訊號。
+        a.crossed = t > AVGWARM;
+        a.from = t;
+        a.hold = last - t;
+        if (a.crossed) {
+          // 進場的那一刻要和統計算的一致：站上那一分鐘算第 1 分鐘，所以守滿 n 分鐘是第 t+n-1 分鐘。
+          // 進場時間超過 13:00 的日子統計裡沒算（到收盤不滿 30 分鐘），所以也不列出來。
+          a.rows = HOLDS.filter((n) => a.hold >= n && t + n - 1 <= AVGLAST)
+            .map((n) => [n, odds(INTRA, "股價站上盤中均價線後", `守住 ${n} 分鐘`), t + n - 1, curve[t + n - 1]]);
+          a.late = HOLDS.some((n) => a.hold >= n && t + n - 1 > AVGLAST);
+          a.next = HOLDS.find((n) => a.hold < n) || null;
+          a.base = odds(INTRA, "不看任何條件", "同樣這 21 個股票-日");
+        }
+      }
+      out.intra = a;
+    }
+
+    // 防守點（停損點）。和長期走勢 app 共用 guard.js。
+    // 使用者 2027-01-02：這一條長期、短期都適用——短期雖然是做當沖或隔日沖，
+    // 但短期 app 也收日K線圖，所以一樣找得出防守點。
+    // 日K是選配的，沒傳就沒這一段。
+    if (kline && kline.bars && kline.bars.length > 5) {
+      const bars = kline.bars.slice();
+      // 日K截圖可能是前一天截的。今天的開高低收已經從分時圖讀到了，補成最後一根，
+      // 防守點才是「今天」的狀態；截圖本來就含今天的話就直接換掉那一根。
+      const today = { d: date, o: open, h: record.high, l: record.low, c: curve[last], v: null };
+      if (bars[bars.length - 1].d === date) bars[bars.length - 1] = today; else bars.push(today);
+      out.guard = root.Guard.defense({ bars, close: curve[last], unit: 0 });
+      if (out.guard) out.guard.當天 = kline.date === date ? null : kline.date;
+      // 雙針探底：今天這一根要用分時圖的開高低收，所以和防守點用同一份補好的 bars
+      out.needle = root.Guard.doubleNeedle({ bars, close: curve[last], unit: 0 });
+      // 壓力線：爆大量黑K的高點。只看今天以前的K棒，今天那一根不算候選
+      out.press = root.Guard.press({ bars, close: curve[last], unit: 0 });
+    } else out.missing.push("個股的日K線圖（個股 → K線 → 日，不要點圖）：防守點（停損點）");
+
     // 60分K 均價線
-    if (!snap) { out.missing.push(`包含前一個交易日（${short(back(1))}）的 60分K線圖（不要點圖）：核對昨收、交易量和均價線的規律`); return out; }
+    if (!snap) { out.missing.push(`包含前一個交易日（${short(back(1))}）的 60分K線圖（不要點圖）：核對昨收、交易量和均價60 的規律（不是分時圖上那條盤中均價線）`); return out; }
     const m = { rows: [], cross: null }, tip = snap.bars[snap.at], price = tip && tip[3], n = bars.length - 1;
     out.ma = m;
     if (snap.ma60 && price && tip[0] <= date && snap.at === snap.bars.length - 1) {
@@ -1915,7 +2588,15 @@ const RULES = {
         else if (h && h.ok && (h.days.length || h.snap)) pendingH.push(h);
         else if (h && h.ok) failed.push(`${file.name}：60分K線圖${h.problems.join("、")}${h.skipped.length ? `（${h.skipped.map((s) => `${short(s.date)} ${s.why}`).join("；")}）` : ""}`);
         else if (k && k.ok && k.index && k.closes) { if (!pendingX || k.date > pendingX.date) pendingX = k; }
-        else if (k && k.ok && k.closes && k.code) pendingK.push(k);
+        else if (k && k.ok && k.closes && k.code) {
+          // 防守點要往回看 30 個交易日的開高低收和量，所以再用 Daily 把每一根K棒讀出來。
+          // 把已經讀好的 k 傳進去，同一張圖不會讀第二次。讀不到就算了，只是少一段提醒。
+          try {
+            const d = Daily.read(img, k);
+            if (d && d.ok && d.bars) k.bars = d.bars.map((q) => ({ d: q.d, o: q.o, h: q.h, l: q.l, c: q.c, v: q.v }));
+          } catch { /* 防守點不是必要的，讀不到就不顯示 */ }
+          pendingK.push(k);
+        }
         else if (k) failed.push(`${file.name}：${k.ok ? "日K線圖" + k.problems.join("、") : k.error || "看不懂這張圖，目前只支援「投資先生」的分時、日K線、60分K線和法人畫面。"}`);
         else if (!r.curve) failed.push(`${file.name}：${r.problems.join("、")}。請改用原始截圖。`);
         else pending.push(r);
@@ -2077,7 +2758,9 @@ const RULES = {
       const curve = r.curve.map((p) => Math.round(Math.min(v.high, Math.max(v.low, p)) * 100) / 100);
       curve[0] = v.open;
       curve[curve.length - 1] = v.price;
-      return { ...v, date, curve };
+      // 均價線：讀不到就不存，判讀時自然會少掉那一條規律。數字不跟著使用者的修正調整，
+      // 因為均價線是另外描出來的一條線，和開盤、現價那幾個欄位沒有直接關係。
+      return { ...v, date, curve, avg: r.avg || null };
     });
     const codes = new Set(fresh.map((r) => r.code));
     let added = 0, patched = false;
@@ -2274,7 +2957,10 @@ const RULES = {
     const snaps = (load(SNAPS, {})[record.code] || []).filter((s) => s.bars.some((b) => b[0] === record.date) || s.to === HourK.shift(record.date, -1));
     // 剛好到當天的那一張優先；更晚的截圖也可以用來回頭看
     const snap = snaps.find((s) => s.to === record.date) || snaps.find((s) => s.to > record.date) || snaps[snaps.length - 1] || null;
-    return Judge.run({ record, market, snap, flows: load(FLOWS, {})[record.code], closes: Analysis.closeBook(all, klines, load(CLOSES, {}))[record.code] || {}, index: indexBook() });
+    // 防守點用日K的每一根K棒算。挑這一檔在當天或當天以前、最新的那一張日K。
+    const mine = klines.filter((k) => k.code === record.code && k.bars && k.date <= record.date).sort((a, b) => (a.date < b.date ? -1 : 1));
+    const kline = mine[mine.length - 1] || null;
+    return Judge.run({ record, market, snap, kline, flows: load(FLOWS, {})[record.code], closes: Analysis.closeBook(all, klines, load(CLOSES, {}))[record.code] || {}, index: indexBook() });
   }
 
   function judgeCard(record, market, all, klines) {
@@ -2334,6 +3020,86 @@ const RULES = {
     }
     const lines = (rows) => rows.map(([l, by]) => el("div", { className: "odds" }, el("span", { textContent: l }), el("b", { textContent: odds(pooled(by)) }), own(by) ? el("span", { className: "muted", textContent: own(by) }) : null));
     const part = (title, ...rest) => box.append(el("div", { className: "rule" }, el("p", { textContent: title }), ...rest));
+    // 防守點（停損點）：用日K算的，和盤中那幾條不是同一個時間尺度，所以另外一區。
+    // 和長期走勢 app 顯示同一份結果（算法在共用的 guard.js），措辭也盡量一致。
+    if (j.guard) {
+      const g = j.guard, G = Guard.GUARD;
+      const old = g.當天 ? `日K線圖是 ${short(g.當天)} 截的，今天這一根用分時圖的開高低收補上。` : "";
+      if (!g.guard) part(`防守點：最近 ${g.天數} 個交易日裡找不到`, el("p", { className: "muted", textContent: "四個型態（長下引線紅K、開低走高紅K、爆量長下引線、創新高長上引線黑K）都沒有出現，所以畫不出防守點。" + old }));
+      else {
+        const 破 = g.狀態 !== "守住";
+        part(`防守點 ${money(g.guard)}：${g.狀態}`,
+          el("p", { className: 破 ? "warn" : "say", textContent:
+            `現價 ${money(g.收)} ${g.距離 >= 0 ? "高於" : "低於"}防守點 ${money(g.guard)} ${sign(g.距離)}%。`
+            + `防守點取自 ${short(g.from)} 的${g.why}，往回看 ${g.天數} 個交易日、四個型態各推派一根再取最低。${old}` }),
+          g.狀態 === "開盤跳空跌破" ? el("p", { className: "say", textContent:
+            `今天開盤 ${money(g.開)} 就跳空跌破防守點。五檔 64 個交易日的驗證裡，這種日子有 70% 是開低走高（當天平均 +2.77%），不是「今天一定很差」，反而多半會往上回補。但收盤如果守不回防守點之上，之後要小心跌勢。` }) : null,
+          g.狀態 === "收盤跌破" ? el("p", { className: "warn", textContent:
+            "收盤跌破防守點。五檔合計，之後 5 個交易日收更低的機率是 67%（不看條件的基準是 56%），但拆開來差很多：達發 67%、啟碁 60%、聯發科 67% 比各自的基準高，瑞昱 0%、創意 33% 反而比基準低，沒有通過「每一檔都 65%」的門檻。" }) : null,
+          g.之前就破 ? el("p", { className: g.收盤跌破 ? "warn" : "say", textContent: `昨收 ${money(g.昨收)} 就已經在防守點之下，所以今天不算「今天跌破」。${g.收盤跌破 ? "到現在還沒收回防守點之上。" : "今天已經收回防守點之上。"}` }) : null,
+          // 短線參考：當沖、隔日沖用的比較近的價位。和主防守點同一根時只標註，不重複列價位。
+          g.短線 && g.短線.length ? el("div", {},
+            el("p", { textContent: "短線參考（當沖、隔日沖）" }),
+            ...g.短線.map((k) => el("p", { className: k.破 ? "warn" : "say", textContent:
+              `${k.labels.join("，也是")}：${short(k.from)} 的${k.why} ${money(k.price)}，現價 ${k.距離 >= 0 ? "高出" : "低於"} ${Math.abs(k.距離).toFixed(1)}%${k.破 ? "（已經跌破）" : ""}${k.同主防守點 ? "。和上面的防守點是同一根。" : "。"}` })),
+            el("p", { className: "muted", textContent:
+              g.候選數 === 1 ? `這 ${g.天數} 個交易日裡四個型態只推派出 1 根，所以短線和波段是同一個價位。`
+                : `上面那個防守點是四個型態的候選裡最低的，當波段停損用；距離常常很遠（五檔的統計中位 +11.1%、最大 +75.7%），所以另外列這兩個比較近的候選當短線參考。這一段沒有另外驗過機率。` })) : null,
+          el("p", { className: "muted", textContent:
+            `四個型態：① 長下引線紅K（下引線超過當天全距的 ${G.引線 * 100}%）② 開低走高紅K（開盤低於昨收、收盤高於開盤）③ 爆量＋長下引線（量達前 5 天平均的 ${G.爆量} 倍，在 ① 裡取量最大那根）④ 創 ${G.天數} 日新高＋長上引線黑K（取它前一天那根大量紅棒的最低價）。使用者定義：四個是充分條件不是必要條件，互相重複沒關係，最後只取最低價。` }),
+          el("p", { className: "muted", textContent: "這一段當提醒用，只報現況，不附機率：這條在五檔、64 個交易日的驗證裡沒有通過「每一檔都 65%」的門檻。過去各天的開高低收和量柱由日K圖讀出，是約略值。" }));
+      }
+    }
+    // 壓力線：爆大量黑K的高點。和雙針無關，獨立一條。措辭比照雙針，要短。
+    if (j.press) {
+      const r = j.press;
+      part("壓力線",
+        el("p", { className: r.已突破 ? "say" : "warn", textContent: r.已突破
+          ? `壓力線 ${money(r.price)}，股價已經突破，有機會繼續向上攻。`
+          : `壓力線 ${money(r.price)}，突破就有機會繼續向上攻。` }),
+        el("p", { className: "muted", textContent:
+          `來自 ${short(r.from)} 那根黑K的高點`
+          + (r.倍數 === null ? "（量讀不出來）" : r.爆量 ? `，量是前 5 天均量的 ${r.倍數.toFixed(1)} 倍` : `，近 ${r.天數} 個交易日沒有一根黑K爆量，取量最大的那根（${r.倍數.toFixed(1)} 倍）`)
+          + "。價跌量增代表套牢賣壓較多，所以高點成為壓力。" }));
+    }
+    // 雙針探底：用日K算的，緊接在防守點後面，因為兩者都是在講下引線。
+    // 措辭由使用者 2027-01-02 指定，要短。
+    if (j.needle) {
+      const p = j.needle, 現價 = record.curve[j.last], 破 = 現價 < p.第二根低;
+      part("雙針探底",
+        el("p", { className: 破 ? "warn" : "say", textContent: 破
+          ? `目前出現雙針探底型態，但已經跌破 ${money(p.第二根低)}，支撐力道消失。`
+          : `目前出現雙針探底型態，不能再跌破 ${money(p.第二根低)}，否則支撐力道就會消失。` }),
+        p.頸線 === null ? null : el("p", { className: p.已突破 ? "say" : "warn", textContent: p.已突破
+          ? `頸線 ${money(p.頸線)}，股價已經突破頸線，有機會繼續上攻。`
+          : `頸線 ${money(p.頸線)}，股價若能突破頸線就有機會繼續上攻，否則頸線將成為暫時壓力。` }),
+        el("p", { className: "muted", textContent: "和上面的防守點一起看：持續跌破防守點就是持續跌破支撐，下殺風險大增。盤中今天這一根用現價，收盤前還會變。" }),
+        el("p", { className: "warn", textContent: "還沒驗證：六檔 899 個股票-日只找到 5 次，3 檔掛零，算不出機率。" }));
+    }
+    // 盤中均價線：和上面那張當沖表不一樣，訊號不綁 10:00／11:00／12:00，
+    // 而是「從站上那一刻算起守了幾分鐘」，所以另外一區、另外寫說明。
+    if (j.intra) {
+      const a = j.intra, away = `${Math.abs(a.away).toFixed(2)}%`;
+      part(!a.above
+        ? `盤中均價線：目前股價 ${money(a.price)} 在盤中均價線 ${money(a.avg)} 之下 ${away}，不符合「站上均價線」的條件`
+        : !a.crossed
+          ? `盤中均價線：今天一開盤就在均價線之上，中間沒有跌破過，所以沒有「由下往上站上」的動作（目前股價 ${money(a.price)}、均價 ${money(a.avg)}，高出 ${away}）。統計只算真的穿過去的那些次，這種日子不適用。`
+          : `盤中均價線：${clock(a.from)} 站上，到 ${clock(j.last)} 已經守住 ${a.hold} 分鐘沒有跌破（目前股價 ${money(a.price)}、均價 ${money(a.avg)}，高出 ${away}）`,
+        ...a.rows.map(([n, by, at, px]) => el("div", { className: "odds" },
+          el("span", {}, `守滿 ${n} 分鐘時做多，抱到收盤獲利`, el("small", { textContent: `${clock(at)} 滿足，當時股價 ${money(px)}` })),
+          el("b", { textContent: odds(pooled(by)) }),
+          own(by) ? el("span", { className: "muted", textContent: own(by) }) : null)),
+        a.base ? el("p", { className: "muted", textContent: `同樣這 21 個股票-日，不看任何條件、任意一分鐘做多抱到收盤的基準是 ${odds(pooled(a.base))}。守住 5 分鐘、10 分鐘和這個基準沒兩樣，要 20 分鐘以上才看得出差別。` }) : null,
+        // 統計是在「守滿的那一刻」進場，現在再進場已經是另一個價位了，不講明會被當成現在可以照著做
+        a.rows.length && j.last > a.rows[a.rows.length - 1][2]
+          ? el("p", { className: "warn", textContent: `⚠ 上面的機率是在守滿的那一刻進場算出來的。最後那一條在 ${clock(a.rows[a.rows.length - 1][2])} 就滿足了，到現在已經過了 ${j.last - a.rows[a.rows.length - 1][2]} 分鐘，股價從 ${money(a.rows[a.rows.length - 1][3])} 變成 ${money(a.price)}，現在才進場不是同一回事。` })
+          : null,
+        a.crossed && a.next ? el("p", { className: "muted", textContent: `再守 ${a.next - a.hold} 分鐘（到 ${clock(a.from + a.next)}）就滿 ${a.next} 分鐘。` }) : null,
+        // 13:00 以後才進場的日子統計裡沒算（到收盤不滿 30 分鐘），所以那些門檻不列機率
+        a.late ? el("p", { className: "muted", textContent: "有些門檻雖然守滿了，但進場時間會落在 13:00 之後。統計只算 13:00 以前進場的日子（之後進場，到收盤不滿 30 分鐘），所以那幾條沒有機率可列。" }) : null,
+        el("p", { className: "muted", textContent: "這一組只統計了 2026/12/24、12/29、12/31 三個交易日、9 檔、21 個股票-日，而且三天全部是上漲日，樣本遠少於其他規律。按交易日拆開，守住 20 分鐘的機率是 12/24 100%、12/29 100%、12/31 50%。" }),
+        el("p", { className: "muted", textContent: `乖離（股價和均價差多少）目前是 ${a.above ? "高出" : "低於"} ${away}，只是資訊：「低於均價就做多、高於均價就做空」那一條要先分多頭或空頭格局才算得準，格局怎麼判斷還沒定義，所以還沒做成規律。` }));
+    }
     if (j.gap) {
       const g = j.gap, name = `跳空開${g.way > 0 ? "高" : "低"} ${g.size.toFixed(1)}%`;
       part(g.hit ? `${name}，今天已經回到昨收 ${money(record.prev)}` : `${name}，還沒回到昨收 ${money(record.prev)}。回到昨收的機率為`, ...lines(g.rows), ...(g.stay ? lines([[`今天收盤仍${g.way > 0 ? "高" : "低"}於昨收（從開盤起算）`, g.stay]]) : []));
@@ -2371,10 +3137,20 @@ const RULES = {
     head.push(`走勢讀到：${clock(lastMinute(run))}`);
     if (run.ks && run.ks.length) head.push(`只有日K線圖、沒有分時圖的：${run.ks.map((c) => `${names[c] || c} ${c}`).join("、")}`);
     head.push(run.market ? `大盤：昨收 ${run.market.prev}、開 ${run.market.open}、當時 ${run.market.price}` : "大盤：沒有上傳（大盤方向的規律會算不出來）");
-    const rows = ["", "#日期,截圖時間,進場時間,代號,名稱,昨收,開盤,當時價,當時最高,當時最低,方向,機率%,規律條數"], side = [], detail = [];
+    const rows = ["", "#日期,截圖時間,進場時間,代號,名稱,昨收,開盤,當時價,當時最高,當時最低,方向,機率%,規律條數"], side = [], detail = [], intra = [];
     for (const o of list) {
       const r = o.record, j = judgeOf(r, run.market, all, klines), at = j.now, shot = clock(r.curve.length - 1);
       const base = `${date},${shot},${at < 0 ? "未到10:00" : Judge.TIMES[at]},${r.code},${r.name},${r.prev},${r.open},${r.price},${r.high},${r.low}`;
+      // 盤中均價線是進場訊號，但時間點不是 10:00／11:00／12:00，塞不進下面那張 CSV，所以自成一區。
+      // 也要放在「還不到 10:00」的早退之前：這一條不需要等到 10:00，09:30 站上守滿 20 分鐘就算數。
+      const both = (by) => `合計 ${odds(pooled(by))}${by[r.code] ? `，本檔 ${odds(by[r.code])}` : "，本檔 無資料"}`;
+      if (j.intra && j.intra.rows.length) {
+        // 使用者採用的門檻是 20 分鐘，記錄就以那一條為準；還沒滿 20 分鐘才退而記最高的那一條
+        const x = j.intra.rows.find((v) => v[0] === 20) || j.intra.rows[j.intra.rows.length - 1];
+        intra.push(`${r.name} ${r.code}　${clock(j.intra.from)} 站上，到 ${clock(j.last)} 守住 ${j.intra.hold} 分鐘　做多　守滿 ${x[0]} 分鐘（${clock(x[2])}、當時 ${money(x[3])}）的機率 ${both(x[1])}`);
+      } else if (j.intra) {
+        intra.push(`${r.name} ${r.code}　${j.intra.above ? `${clock(j.intra.from)} 站上，只守住 ${j.intra.hold} 分鐘，未滿 5 分鐘` : `在均價線之下 ${Math.abs(j.intra.away).toFixed(2)}%`}　沒有訊號`);
+      }
       if (at < 0) { rows.push(`${base},還不能判讀,,`); continue; }
       const cells = j.rows.map((x) => x.cells[at]).filter(Boolean);
       let any = false;
@@ -2397,11 +3173,12 @@ const RULES = {
         }
       }
       // 這兩種不是進場訊號，另外附上，方便一起檢討
-      const both = (by) => `合計 ${odds(pooled(by))}${by[r.code] ? `，本檔 ${odds(by[r.code])}` : "，本檔 無資料"}`;
       for (const c of j.close) { const cell = c.cells[at]; if (cell) side.push(`${r.name} ${c.label}：${cell.word}，${both(cell.by)}`); }
       if (j.peak && j.peak.cells[at]) side.push(`${r.name} 當天最高價已經出現：${both(j.peak.cells[at].by)}`);
     }
     return head.concat(rows,
+      intra.length ? ["", "（盤中均價線。進場時間不是 10:00／11:00／12:00，是從站上那一刻算起守滿幾分鐘。",
+        "　只統計 2026/12/24、12/29、12/31 三個交易日、9 檔、21 個股票-日，三天全部是上漲日，樣本遠少於其他規律）"].concat(intra) : [],
       side.length ? ["", "（以下不是進場訊號）"].concat(side) : [],
       detail.length ? ["",
         "（各條規律的明細。合計＝五檔合併後的數字，也就是上面那一行的機率來源；本檔＝這一檔自己的數字。兩者差很多時，以本檔為準。",
@@ -2647,7 +3424,8 @@ const RULES = {
       g.note ? el("p", { className: "muted", textContent: g.note }) : null,
       ...g.rules.map((r) => el("div", { className: "rule" }, el("p", { textContent: r.text }),
         ...r.rows.map(([label, by]) => el("div", { className: "odds" }, el("span", { textContent: label }), el("b", { textContent: odds(pooled(by)) }),
-          el("span", { className: "muted" }, ...RULES.stocks.filter(([code]) => by[code]).map(([code, name]) => el("span", { className: "one", textContent: `${name} ${odds(by[code])}` }))))),
+          // 群組可以自己帶一份 stocks（盤中均價線那組的股票和其他組不一樣），沒帶就用全域那份
+          el("span", { className: "muted" }, ...(g.stocks || RULES.stocks).filter(([code]) => by[code]).map(([code, name]) => el("span", { className: "one", textContent: `${name} ${odds(by[code])}` }))))),
         r.note ? el("p", { className: "muted", textContent: r.note }) : null)))));
   }
   showRules();
